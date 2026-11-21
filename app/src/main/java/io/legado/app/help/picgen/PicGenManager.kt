@@ -54,7 +54,7 @@ object PicGenManager {
     private const val COOLDOWN_SEC = 45L          //连续失败冷却
     private const val MAX_FAIL = 2                //连续失败次数阈值
     private const val PEEK_PAGES = 2              //预读页数：当前页 + 后 2 页
-    private const val MAX_CONCURRENT = 5         //并发任务上限
+    private const val MAX_CONCURRENT = 5         //并发任务上限(基线, 进化旋钮可调 1..5)
     private const val AGNES_WAVE = 2             //agnes 一波并发请求数(与服务器并发闸一致)
     private const val PROMPT_MAX = 3000         //生图提示词上限（含当前页全文，远超旧 900）
 
@@ -82,6 +82,7 @@ object PicGenManager {
             startComboRecoveryLoop()
             startPrefetchLoop()
             startBenchmarkLoop()
+            startEvolutionLoop()
             //全渠道探活循环(自动重试 win/cat/tailscale/本地模型):
             //内网断链或本地渠道缺失时 30s 快速重试; 全部健康后 2min 慢扫
             //模型发现(svcModels)带 5min 节流, 不随探活频率打满 agnes 限流额度
@@ -573,6 +574,107 @@ object PicGenManager {
         return ((genMs + readMs - 1) / readMs).toInt().coerceIn(1, 10)
     }
 
+    // ---- 进化旋钮: 运行中可调的调度参数, 由进化控制器(LLM 辅助)按就绪率反馈自动调节 ----
+    @Volatile var knobMaxConcurrent = MAX_CONCURRENT   //1..5 并发任务上限
+    @Volatile var knobHorizonPad = 6                    //2..10 视界 = stride + pad
+    @Volatile var knobFill = 1                          //0/1 空闲容量填充更远页
+    @Volatile var knobBackoffSec = 60                   //20..120 失败退避(秒)
+
+    /** 当前旋钮值快照(调试日志+LLM 输入用) */
+    fun knobs(): String = "maxConcurrent=$knobMaxConcurrent horizonPad=$knobHorizonPad fill=$knobFill backoffSec=$knobBackoffSec"
+
+    // ---- 进化控制器: 运行中把调度统计发给大模型, 由大模型调旋钮, 就绪率对比决定保留/回滚 ----
+    //无 LLM 通道时退化为本地爬山: 就绪率降了回滚上一次调整, 升了保留并试探
+    private var lastReadyRate = -1
+    private var lastKnobs = ""
+
+    /** 应用一组旋钮值(带范围钳制) */
+    private fun applyKnobs(mc: Int, hp: Int, fill: Int, bs: Int) {
+        knobMaxConcurrent = mc.coerceIn(1, MAX_CONCURRENT)
+        knobHorizonPad = hp.coerceIn(2, 10)
+        knobFill = fill.coerceIn(0, 1)
+        knobBackoffSec = bs.coerceIn(20, 120)
+    }
+
+    private fun snapshotKnobs(): String = knobs()
+
+    /**
+     * 进化一步(每 3 分钟由循环调用):
+     * 1. 有就绪率样本时, 与上次对比: 变差 → 回滚上一组旋钮; 变好/持平 → 保留
+     * 2. 生成当前统计(旋钮/就绪率/R/G/模型耗时), 发给大模型请求调参 JSON
+     * 3. LLM 返回合法 JSON → 应用; 失败 → 本地爬山随机试探一步
+     */
+    private suspend fun evolveStep() {
+        val rate = avgReadyRate()
+        //就绪率反馈: 上次调整后变差 → 回滚
+        if (rate in 0..100 && lastReadyRate in 0..100 && rate < lastReadyRate - 10 && lastKnobs.isNotEmpty()) {
+            LogUtils.d(TAG, "进化: 就绪率$lastReadyRate%→$rate% 回滚旋钮[$lastKnobs]")
+            //回滚=恢复默认, 下轮重新进化
+            applyKnobs(MAX_CONCURRENT, 6, 1, 60)
+            lastKnobs = ""
+            lastReadyRate = rate
+            return
+        }
+        lastReadyRate = rate
+        //统计快照 → LLM
+        val models = modelTimes.entries.take(6).joinToString(", ") { (k, q) ->
+            val avg = synchronized(q) { if (q.isEmpty()) 0L else q.sum() / q.size }
+            "$k=${avg / 1000}s"
+        }
+        val prompt = """你是移动阅读应用的图片预取调度优化器。根据以下运行数据调整调度参数, 目标: 最大化图片就绪率(阅读翻到页时图片已就绪的比例)。
+当前参数: ${knobs()}
+运行数据: 就绪率=$rate%(最近20页, 100%=翻页瞬间有图/50%=半页前出现/25%=半页后/0%=读完没图), 平均阅读=${avgReadMs() / 1000}s/页, 平均生图=${avgGenTimeMs() / 1000}s/张, 模型耗时[$models], 预取视界=${prefetchHorizon()}页
+可调参数(范围): maxConcurrent(1-5 并发生图任务数), horizonPad(2-10 预取视界加成页数), fill(0-1 是否空闲容量填充更远页), backoffSec(20-120 失败退避秒数)
+只输出一行 JSON, 不要解释: {"maxConcurrent":N,"horizonPad":N,"fill":0或1,"backoffSec":N}"""
+        var applied = false
+        try {
+            val resp = chatRace(prompt)
+            if (resp != null) {
+                val jsonStr = Regex("\\{[^}]*\\}").find(resp)?.value
+                if (jsonStr != null) {
+                    val obj = parseJson(jsonStr)
+                    if (obj != null) {
+                        val mc = obj.get("maxConcurrent")?.asInt ?: knobMaxConcurrent
+                        val hp = obj.get("horizonPad")?.asInt ?: knobHorizonPad
+                        val fl = obj.get("fill")?.asInt ?: knobFill
+                        val bs = obj.get("backoffSec")?.asInt ?: knobBackoffSec
+                        lastKnobs = snapshotKnobs()
+                        applyKnobs(mc, hp, fl, bs)
+                        applied = true
+                        LogUtils.d(TAG, "进化: LLM调参 ${knobs()}(就绪率$rate%)")
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+        }
+        if (!applied) {
+            //LLM 不可用: 本地爬山(小步随机试探)
+            lastKnobs = snapshotKnobs()
+            applyKnobs(
+                knobMaxConcurrent + listOf(-1, 0, 1).random(),
+                knobHorizonPad + listOf(-1, 0, 1).random(),
+                knobFill,
+                knobBackoffSec + listOf(-10, 0, 10).random()
+            )
+            LogUtils.d(TAG, "进化: 本地试探 ${knobs()}(就绪率$rate%)")
+        }
+    }
+
+    private fun startEvolutionLoop() {
+        scope.launch {
+            while (true) {
+                kotlinx.coroutines.delay(3 * 60_000L)
+                if (!PicGenConfig.windowShow) continue
+                if (readyScoresCount() < 5) continue  //样本不足不调
+                try { evolveStep() } catch (e: Exception) { /* 进化失败不影响阅读 */ }
+                saveStats()
+            }
+        }
+    }
+
+    private fun readyScoresCount(): Int = synchronized(readyScores) { readyScores.size }
+
     // ---- 就绪率统计: 图片是否在阅读时间内出现(100/50/25/0 四档) ----
     //翻页时结算上一页: 翻到瞬间已就绪=100%; 读完一半前出现=50%;
     //一半后出现=25%; 读完也没出现=0。滑动窗口最近 20 页, 显示在图片窗口左上角
@@ -627,10 +729,10 @@ object PicGenManager {
     private const val DEFAULT_READ_MS = 8_000L
     private const val DEFAULT_GEN_MS = 30_000L
 
-    /** 预取视界(页数): 步长+6, 随 R/G 实时变化, 封顶 20 */
+    /** 预取视界(页数): 步长+pad(旋钮), 随 R/G 实时变化, 封顶 20 */
     fun prefetchHorizon(): Int {
         val stride = sparseStride()
-        return (stride + 6).coerceIn(6, 20)
+        return (stride + knobHorizonPad).coerceIn(6, 20)
     }
 
     fun onVisiblePagesChanged(pages: List<Pair<String, String>>) {
@@ -684,8 +786,8 @@ object PicGenManager {
             val (key, text) = pages[i]
             if (isReady(key)) { ready++; continue }
             if (jobs.containsKey(key)) continue
-            if (now - (lastFailAt[key] ?: 0L) < RETRY_BACKOFF_MS) continue
-            if (active >= MAX_CONCURRENT) break
+            if (now - (lastFailAt[key] ?: 0L) < knobBackoffSec * 1000L) continue
+            if (active >= knobMaxConcurrent) break
             genFor(key, text); active++; scheduled++
         }
         //第二优先: 截止时间内能就绪的页(距离升序)
@@ -695,27 +797,29 @@ object PicGenManager {
             val text = page.second
             if (isReady(key)) continue
             if (jobs.containsKey(key)) continue
-            if (now - (lastFailAt[key] ?: 0L) < RETRY_BACKOFF_MS) continue
-            if (active >= MAX_CONCURRENT) break
+            if (now - (lastFailAt[key] ?: 0L) < knobBackoffSec * 1000L) continue
+            if (active >= knobMaxConcurrent) break
             if (deadlineOk(i, active)) {
                 genFor(key, text); active++; scheduled++
             }
         }
         //容量填充: 剩余槽位调度更远页(即使会迟到, 也进缓存供回看/停留);
-        //留 1 个空槽给后续截止页, 防止晚到图占满饿死准时图
-        for ((i, page) in pages.withIndex()) {
-            val key = page.first
-            val text = page.second
-            if (isReady(key)) continue
-            if (jobs.containsKey(key)) continue
-            if (now - (lastFailAt[key] ?: 0L) < RETRY_BACKOFF_MS) continue
-            if (active >= MAX_CONCURRENT - 1) break
-            if (i <= 1 || deadlineOk(i, active)) continue  //已在前面调度过
-            genFor(key, text); active++; scheduled++; skipped++
+        //留 1 个空槽给后续截止页, 防止晚到图占满饿死准时图; 旋钮可关
+        if (knobFill > 0) {
+            for ((i, page) in pages.withIndex()) {
+                val key = page.first
+                val text = page.second
+                if (isReady(key)) continue
+                if (jobs.containsKey(key)) continue
+                if (now - (lastFailAt[key] ?: 0L) < knobBackoffSec * 1000L) continue
+                if (active >= knobMaxConcurrent - 1) break
+                if (i <= 1 || deadlineOk(i, active)) continue  //已在前面调度过
+                genFor(key, text); active++; scheduled++; skipped++
+            }
         }
         if (scheduled > 0 || ready > 0) {
             LogUtils.d(TAG, "预取调度: 新排$scheduled 已就绪$ready 满载跳过$skipped " +
-                "(R=${R / 1000}s/页 G=${G / 1000}s/张 视界=${prefetchHorizon()}页 并发$active/${MAX_CONCURRENT} size=$dynamicSizePx)")
+                "(R=${R / 1000}s/页 G=${G / 1000}s/张 视界=${prefetchHorizon()}页 并发$active/${knobMaxConcurrent} size=$dynamicSizePx)")
         }
     }
 
