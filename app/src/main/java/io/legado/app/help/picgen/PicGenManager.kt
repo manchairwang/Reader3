@@ -1795,6 +1795,12 @@ object PicGenManager {
         if (!routeAvailable(rkey)) return null
         val c = combo("local", base, "")
         if (!comboOk(c)) return null
+        //本地慢死保护: 单 GPU 排队会把整场竞速拖到超时(实测 qwen 挂后 519s/594s 超时×N),
+        //本地模型平均耗时>90s 时退出竞速 10 分钟, 由云端渠道接管
+        val localAvg = modelTimes.entries.firstOrNull { it.key.startsWith("local") }?.let {
+            synchronized(it.value) { if (it.value.isEmpty()) 0L else it.value.sum() / it.value.size }
+        } ?: 0L
+        if (localAvg > 90_000L) return null
         val t0 = System.currentTimeMillis()
         return try {
             //OpenAI 兼容格式优先: sdcpp 系服务不认 size/response_format 而用默认超大尺寸导致超时,
@@ -1820,6 +1826,7 @@ object PicGenManager {
             if (item != null) {
                 recordSuccess(rkey)
                 comboSuccess(c)
+                recordModelTime("local", "qwen-sdcpp", System.currentTimeMillis() - t0)
                 return item.first
             }
             //sdapi/v1/txt2img 兜底
@@ -1856,7 +1863,10 @@ object PicGenManager {
             if (e is kotlinx.coroutines.CancellationException) throw e
             recordFailure(rkey)
             comboSlow(c)
-            LogUtils.d(TAG, "local fail: $base ${System.currentTimeMillis() - t0}ms ${e.message}")
+            //本地慢死也计耗时样本(喂慢死保护)
+            val cost = System.currentTimeMillis() - t0
+            if (cost >= 5_000L) recordModelTime("local", "qwen-sdcpp", cost)
+            LogUtils.d(TAG, "local fail: $base ${cost}ms ${e.message}")
             null
         } finally {
             //本地专家通常 30-50s；超过慢阈值视为慢，连 COMBO_SLOW_MAX 次下线
