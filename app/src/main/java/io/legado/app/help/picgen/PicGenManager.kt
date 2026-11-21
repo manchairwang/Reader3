@@ -336,22 +336,29 @@ object PicGenManager {
 
     //omni 生图成败驱动渠道开关: 探活端点不可靠(models 503/慢 ≠ 生图坏),
     //渠道"开"由探活决定, "关"只看连续生图失败
-    @Volatile
-    private var omniFailStreak = 0
+    //连败按 host 隔离: cat 403 不拖累 win, win 断链不拖累 cat(实测教训: 全局计数互相污染)
     @Volatile
     private var omniLastSuccessAt = 0L
-    @Volatile
-    private var omniDisabledUntil = 0L
+    private val omniHostFailStreak = ConcurrentHashMap<String, Int>()
+    private val omniHostDisabledUntil = ConcurrentHashMap<String, Long>()
     private const val OMNI_FAIL_STREAK_MAX = 3          //连败 3 次禁用
     private const val OMNI_DISABLE_MS = 5 * 60_000L     //禁用 5 分钟后由探活/重试恢复
     private const val OMNI_FRESH_SUCCESS_MS = 10 * 60_000L
 
-    /** omni 族当前是否该参与生图(未被连败禁用) */
-    private fun omniAlive(): Boolean = System.currentTimeMillis() >= omniDisabledUntil
+    /** 该 host 上游(归一后)当前是否参与生图(未被连败禁用) */
+    private fun omniHostAlive(hostName: String): Boolean {
+        val up = if (hostName == "win-local") "win" else hostName
+        return System.currentTimeMillis() >= (omniHostDisabledUntil[up] ?: 0L)
+    }
+
+    /** omni 族当前是否该参与生图(至少一个上游未被连败禁用) */
+    private fun omniAlive(): Boolean {
+        val anyOn = PicGenConfig.channelOmniWin || PicGenConfig.channelOmniCat
+        return anyOn && (omniHostAlive("win") || omniHostAlive("cat"))
+    }
 
     /** 内网生图"实际"可用: 网关开着且没被连败禁用——agnes_user 是否解禁以此为准 */
-    private fun omniUsable(): Boolean =
-        (PicGenConfig.channelOmniWin || PicGenConfig.channelOmniCat) && omniAlive()
+    private fun omniUsable(): Boolean = omniAlive()
 
     //本地生图(pony/qwen sdcpp)单 GPU 串行闸: 2 并发会让两个请求一起排队超时(实测 110s/138s)
     private val localSemaphore = Semaphore(1)
@@ -1142,6 +1149,10 @@ object PicGenManager {
                 }
             } finally {
                 jobs.remove(cacheKey)
+                //任务结束即时补位: 不等下一轮 10s 调度, 并发槽位尽快用满
+                if (PicGenConfig.windowShow && lastPages.isNotEmpty()) {
+                    try { prefetchPass() } catch (e: Exception) { /* 补位失败无妨 */ }
+                }
             }
         }
         jobs[cacheKey] = job
@@ -1546,8 +1557,10 @@ object PicGenManager {
     private suspend fun imageOmniroute(prompt: String): Pair<ByteArray, String>? {
         val tasks = ArrayList<suspend () -> Pair<ByteArray, String>?>()
         for (host in PicGenChannels.OMNI_HOSTS) {
+            //win-local=模拟器本机 localhost, 永远连不上(实测白烧 15s 连接超时), 直接剔除
+            if (host.name == "win-local") continue
             val chOn = if (host.name == "cat") PicGenConfig.channelOmniCat else PicGenConfig.channelOmniWin
-            if (!chOn || !hostReachable(host)) continue
+            if (!chOn || !hostReachable(host) || !omniHostAlive(host.name)) continue
             for (m in PicGenChannels.OMNI_IMAGE_MODELS) {
                 tasks.add {
                     omniOnce(host.base, host.token, host.name, m, prompt)
@@ -1589,7 +1602,7 @@ object PicGenManager {
             val item = parseImageResponse(data)
                 ?: throw IllegalStateException("响应无 b64_json 也无 url")
             recordSuccess(rkey)
-            omniFailStreak = 0
+            omniHostFailStreak.remove(hostName)
             omniLastSuccessAt = System.currentTimeMillis()
             recordModelTime(hostName, model, System.currentTimeMillis() - t0)
             item.first to "${model}@${hostName}"
@@ -1598,11 +1611,14 @@ object PicGenManager {
             recordFailure(rkey)
             val cost = System.currentTimeMillis() - t0
             if (cost >= 5_000L) recordModelTime(hostName, model, cost)
-            omniFailStreak++
-            if (omniFailStreak >= OMNI_FAIL_STREAK_MAX) {
+            //连败按 host 隔离计数
+            val up = if (hostName == "win-local") "win" else hostName
+            val streak = (omniHostFailStreak[up] ?: 0) + 1
+            omniHostFailStreak[up] = streak
+            if (streak >= OMNI_FAIL_STREAK_MAX) {
                 //连败禁用: models 探活不可靠(503/慢≠生图可用), 以真实生图成败为准
-                omniDisabledUntil = System.currentTimeMillis() + OMNI_DISABLE_MS
-                LogUtils.d(TAG, "omni 连败$omniFailStreak 次, 禁用 ${OMNI_DISABLE_MS / 1000}s, 放行用户 key 渠道")
+                omniHostDisabledUntil[up] = System.currentTimeMillis() + OMNI_DISABLE_MS
+                LogUtils.d(TAG, "omni $up 连败$streak 次, 禁用 ${OMNI_DISABLE_MS / 1000}s, 放行用户 key 渠道")
             }
             LogUtils.d(TAG, "omni fail: $hostName $model ${e.message}")
             null
