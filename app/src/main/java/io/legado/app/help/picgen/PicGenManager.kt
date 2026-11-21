@@ -711,7 +711,22 @@ object PicGenManager {
             val resp = chatRace(prompt)
             if (resp != null) {
                 evoLog("LLM 咨询: 诊断[$diagText] → 回答: ${resp.take(500)}")
-                val jsonStr = Regex("\\{[^}]*\\}").find(resp)?.value
+                //嵌套花括号的安全提取: 找第一个 '{' 起到与之配平的 '}'(LLM 回答可能含 measures 数组,
+                //原 \{[^}]*\} 在嵌套处截断导致解析失败静默落本地处方)
+                val jsonStr = run {
+                    val start = resp.indexOf('{')
+                    if (start < 0) null else {
+                        var depth = 0
+                        var end = -1
+                        for (i in start until resp.length) {
+                            when (resp[i]) {
+                                '{' -> depth++
+                                '}' -> { depth--; if (depth == 0) { end = i; break } }
+                            }
+                        }
+                        if (end > start) resp.substring(start, end + 1) else null
+                    }
+                }
                 if (jsonStr != null) {
                     val obj = parseJson(jsonStr)
                     if (obj != null) {
