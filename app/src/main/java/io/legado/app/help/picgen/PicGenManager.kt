@@ -711,20 +711,22 @@ object PicGenManager {
             val resp = chatRace(prompt)
             if (resp != null) {
                 evoLog("LLM 咨询: 诊断[$diagText] → 回答: ${resp.take(500)}")
+                //剥 Markdown 代码块围栏(LLM 常包裹 ```json ... ```); 围栏文字在 { 之前不影响提取
+                val cleaned = resp.replace("```", "")
                 //嵌套花括号的安全提取: 找第一个 '{' 起到与之配平的 '}'(LLM 回答可能含 measures 数组,
                 //原 \{[^}]*\} 在嵌套处截断导致解析失败静默落本地处方)
                 val jsonStr = run {
-                    val start = resp.indexOf('{')
+                    val start = cleaned.indexOf('{')
                     if (start < 0) null else {
                         var depth = 0
                         var end = -1
-                        for (i in start until resp.length) {
-                            when (resp[i]) {
+                        for (i in start until cleaned.length) {
+                            when (cleaned[i]) {
                                 '{' -> depth++
                                 '}' -> { depth--; if (depth == 0) { end = i; break } }
                             }
                         }
-                        if (end > start) resp.substring(start, end + 1) else null
+                        if (end > start) cleaned.substring(start, end + 1) else null
                     }
                 }
                 if (jsonStr != null) {
@@ -847,8 +849,9 @@ object PicGenManager {
     /** 翻页时调用: 结算上一页得分(用翻页间隔=阅读时长), 开始记录新页 */
     fun onPageTurned(currentKey: String?, readMs: Long) {
         //结算上一页: 阅读时长取本页翻页间隔(与 recordPageRead 同源)
+        //读者停留超 5 分钟不算阅读(样本会污染就绪率窗口, 冻结诊断)
         val prevKey = scoreKey
-        if (prevKey != null && readMs > 0) {
+        if (prevKey != null && readMs > 0 && readMs <= 5 * 60_000L) {
             val now = System.currentTimeMillis()
             val score = when {
                 scoreReadyAtShow -> 100f                    //翻到瞬间已有图
