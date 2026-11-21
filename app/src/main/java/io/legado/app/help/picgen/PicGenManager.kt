@@ -621,10 +621,11 @@ object PicGenManager {
         val out = ArrayList<Diagnosis>()
         val rate = avgReadyRate()
         val g = avgGenTimeMs()
-        //1. 慢性死亡渠道: 某模型平均耗时 >90s 仍参与
-        modelTimes.forEach { (k, q) ->
-            val avg = synchronized(q) { if (q.isEmpty()) 0L else q.sum() / q.size }
-            if (avg > 90_000L) out.add(Diagnosis("慢渠道活跃", "$k=${avg / 1000}s"))
+        //1. 慢性死亡渠道: omni host 模型平均耗时 >90s 仍参与(只诊断 omni——云端用户key渠道是兜底不许禁)
+        for (up in listOf("win", "cat")) {
+            val entry = modelTimes.entries.firstOrNull { it.key.startsWith("$up|") }
+            val avg = entry?.let { synchronized(it.value) { if (it.value.isEmpty()) 0L else it.value.sum() / it.value.size } } ?: 0L
+            if (avg > 90_000L && omniHostAlive(up)) out.add(Diagnosis("慢渠道活跃", "$up=${avg / 1000}s"))
         }
         //2. 生图远慢于翻页: 就绪率必然低
         if (g > 0 && g > avgReadMs() * 3) out.add(Diagnosis("生图远慢于翻页", "G=${g / 1000}s vs R=${avgReadMs() / 1000}s"))
@@ -643,16 +644,21 @@ object PicGenManager {
     private fun executeMeasure(id: String, arg: Int): String {
         return when (id) {
             "disableSlowHost" -> {           //R01: 慢渠道快速禁用
-                omniHostFailStreak.forEach { (up, _) ->
-                    modelTimes["$up|"] ?: modelTimes.entries.firstOrNull { it.key.startsWith(up) }?.let { e ->
-                        val avg = synchronized(e.value) { if (e.value.isEmpty()) 0L else e.value.sum() / e.value.size }
-                        if (avg > arg * 1000L) {
-                            omniHostFailStreak[up] = OMNI_FAIL_STREAK_MAX
-                            omniHostDisabledUntil[up] = System.currentTimeMillis() + OMNI_DISABLE_MS
-                        }
+                //只作用于 omni 网关 host(win/cat)——agnes/sensenova/nim 是用户 key 云端兜底渠道,
+                //不许此措施触碰(实测教训: LLM按诊断选措施后执行器按前缀匹配误杀了唯一稳定的agnes_user,
+                //全部渠道被禁, 就绪率掉0); 且不许禁用最后活着的omni host
+                val aliveBefore = listOf("win", "cat").filter { omniHostAlive(it) }
+                var disabled = 0
+                for (up in aliveBefore) {
+                    val entry = modelTimes.entries.firstOrNull { it.key.startsWith("$up|") }
+                    val avg = entry?.let { synchronized(it.value) { if (it.value.isEmpty()) 0L else it.value.sum() / it.value.size } } ?: 0L
+                    if (avg > arg * 1000L && aliveBefore.size - disabled > 1) {
+                        omniHostFailStreak[up] = OMNI_FAIL_STREAK_MAX
+                        omniHostDisabledUntil[up] = System.currentTimeMillis() + OMNI_DISABLE_MS
+                        disabled++
                     }
                 }
-                "禁用>=${arg}s的慢渠道"
+                if (disabled > 0) "禁用>=${arg}s的慢渠道×$disabled" else "无>=${arg}s的慢渠道(保护兜底渠道)"
             }
             "extendHorizon" -> {             //扩大预取视界
                 knobHorizonPad = (knobHorizonPad + arg).coerceIn(2, 10)
@@ -1774,7 +1780,8 @@ object PicGenManager {
             val streak = (omniHostFailStreak[up] ?: 0) + weight
             omniHostFailStreak[up] = streak
             if (streak >= OMNI_FAIL_STREAK_MAX) {
-                //连败禁用: models 探活不可靠(503/慢≠生图可用), 以真实生图成败为准
+                //连败禁用: models 探活不可靠(503/慢≠生图可用), 以真实生图成败为准; 计数清零防无限涨
+                omniHostFailStreak[up] = 0
                 omniHostDisabledUntil[up] = System.currentTimeMillis() + OMNI_DISABLE_MS
                 LogUtils.d(TAG, "omni $up 连败$streak 次, 禁用 ${OMNI_DISABLE_MS / 1000}s, 放行用户 key 渠道")
             }
