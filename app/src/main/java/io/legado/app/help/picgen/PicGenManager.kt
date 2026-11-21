@@ -357,8 +357,13 @@ object PicGenManager {
         return anyOn && (omniHostAlive("win") || omniHostAlive("cat"))
     }
 
-    /** 内网生图"实际"可用: 网关开着且没被连败禁用——agnes_user 是否解禁以此为准 */
-    private fun omniUsable(): Boolean = omniAlive()
+    /**
+     * 内网生图"实际"可用——agnes_user 是否解禁以此为准:
+     * 网关活着且 10 分钟内有成功; 网关慢性死亡(无成功也够不到连败禁用)时
+     * agnes_user 照常解禁兜底, 保证阅读有图(实测: cat 254s 慢死期间就绪率掉到 0)
+     */
+    private fun omniUsable(): Boolean =
+        omniAlive() && System.currentTimeMillis() - omniLastSuccessAt < OMNI_FRESH_SUCCESS_MS
 
     //本地生图(pony/qwen sdcpp)单 GPU 串行闸: 2 并发会让两个请求一起排队超时(实测 110s/138s)
     private val localSemaphore = Semaphore(1)
@@ -1656,9 +1661,10 @@ object PicGenManager {
             recordFailure(rkey)
             val cost = System.currentTimeMillis() - t0
             if (cost >= 5_000L) recordModelTime(hostName, model, cost)
-            //连败按 host 隔离计数
+            //连败按 host 隔离计数; 单次失败耗时≥90s 记 2 次(慢性死亡的网关要等 3×250s 才禁用, 就绪率掉到 0)
             val up = if (hostName == "win-local") "win" else hostName
-            val streak = (omniHostFailStreak[up] ?: 0) + 1
+            val weight = if (System.currentTimeMillis() - t0 >= 90_000L) 2 else 1
+            val streak = (omniHostFailStreak[up] ?: 0) + weight
             omniHostFailStreak[up] = streak
             if (streak >= OMNI_FAIL_STREAK_MAX) {
                 //连败禁用: models 探活不可靠(503/慢≠生图可用), 以真实生图成败为准
