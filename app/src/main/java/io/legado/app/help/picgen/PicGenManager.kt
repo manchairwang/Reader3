@@ -573,7 +573,51 @@ object PicGenManager {
         return ((genMs + readMs - 1) / readMs).toInt().coerceIn(1, 10)
     }
 
-    // ---- 滚动预取调度：全部参数实时从记录推导 ----
+    // ---- 就绪率统计: 图片是否在阅读时间内出现(100/50/25/0 四档) ----
+    //翻页时结算上一页: 翻到瞬间已就绪=100%; 读完一半前出现=50%;
+    //一半后出现=25%; 读完也没出现=0。滑动窗口最近 20 页, 显示在图片窗口左上角
+    private val readyScores = ArrayDeque<Float>(20)
+    private var scoreKey: String? = null      //正在阅读的页 key
+    private var scoreShownAt = 0L              //该页图片就绪时刻(0=未就绪)
+    private var scoreReadyAtShow = false       //翻到该页瞬间图片是否已就绪
+
+    /** 翻页时调用: 结算上一页得分(用翻页间隔=阅读时长), 开始记录新页 */
+    fun onPageTurned(currentKey: String?, readMs: Long) {
+        //结算上一页: 阅读时长取本页翻页间隔(与 recordPageRead 同源)
+        val prevKey = scoreKey
+        if (prevKey != null && readMs > 0) {
+            val now = System.currentTimeMillis()
+            val score = when {
+                scoreReadyAtShow -> 100f                    //翻到瞬间已有图
+                scoreShownAt > 0L -> {
+                    //图中途出现: 阅读时长一半之前=50, 之后=25
+                    if (now - scoreShownAt <= readMs / 2) 50f else 25f
+                }
+                isReady(prevKey) -> 50f                      //结算时才发现已就绪(回调错过)
+                else -> 0f                                  //读完也没出现
+            }
+            synchronized(readyScores) {
+                readyScores.addLast(score)
+                if (readyScores.size > 20) readyScores.removeFirst()
+            }
+        }
+        //开始记录新页
+        scoreKey = currentKey
+        scoreReadyAtShow = currentKey != null && isReady(currentKey)
+        scoreShownAt = if (scoreReadyAtShow) System.currentTimeMillis() else 0L
+    }
+
+    /** 图片就绪回调时调用: 记录当前页图片出现时刻 */
+    fun onImageShown(cacheKey: String) {
+        if (cacheKey == scoreKey && scoreShownAt == 0L) {
+            scoreShownAt = System.currentTimeMillis()
+        }
+    }
+
+    /** 最近 20 页平均就绪率(0~100), 供图片窗口左上角显示 */
+    fun avgReadyRate(): Int = synchronized(readyScores) {
+        if (readyScores.isEmpty()) -1 else (readyScores.sum() / readyScores.size).toInt()
+    }
     //R = 最近10次翻页间隔均值(阅读速度); G = 最近6次生图耗时均值(生图速度)
     //页在距离 d 处, 读者预计 d×R 后到达; 截止判据: 预计就绪时间(G×排队系数) ≤ d×R
     //无数据时 R/G 用保守默认值, 随记录积累自动收敛到真实节奏

@@ -1069,8 +1069,11 @@ class ReadBookActivity : BaseReadBookActivity(),
         }
         //记录本次翻页间隔（上一次翻页到现在）= 单页阅读耗时，供分辨率决策
         val now = System.currentTimeMillis()
-        if (lastPageChangeAt > 0L) PicGenManager.recordPageRead(now - lastPageChangeAt)
+        val readMs = if (lastPageChangeAt > 0L) now - lastPageChangeAt else 0L
+        if (readMs > 0) PicGenManager.recordPageRead(readMs)
         lastPageChangeAt = now
+        //就绪率结算: 用本次翻页间隔作为上一页的阅读时长
+        PicGenManager.onPageTurned("c${ReadBook.durChapterIndex}@p${ReadBook.durChapterPos}", readMs)
         triggerPicGen()
     }
 
@@ -1090,6 +1093,8 @@ class ReadBookActivity : BaseReadBookActivity(),
      */
     private fun initPicWindow() = binding.run {
         PicGenManager.onImageReady = { key, bitmap, _ ->
+            //就绪率统计: 记录图片出现时刻
+            PicGenManager.onImageShown(key)
             if (key == currentPicKey) {
                 picWindow.setBitmap(bitmap)
                 picWindow.showInfo(PicGenManager.infoFor(key))
@@ -1235,9 +1240,13 @@ class ReadBookActivity : BaseReadBookActivity(),
             currentPicKey = key
             //先显示缓存，无则 loading（loading 保留旧图叠转圈）
             PicGenManager.cachedBitmap(key)?.let {
+                //就绪率统计: 缓存命中即"出现"
+                PicGenManager.onImageShown(key)
                 picWindow.setBitmap(it)
                 picWindow.showInfo(PicGenManager.infoFor(key))
             } ?: picWindow.showLoading(key)
+            //左上角就绪率随翻页刷新(最近20页平均)
+            picWindow.showReadyRate(PicGenManager.avgReadyRate())
         }
         PicGenManager.onVisiblePagesChanged(pages)
     }

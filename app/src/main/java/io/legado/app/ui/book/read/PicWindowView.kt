@@ -37,6 +37,7 @@ class PicWindowView @JvmOverloads constructor(
     private val tvStatus: TextView
     private val btnClose: ImageView
     private val tvInfo: TextView
+    private val tvRate: TextView
     private lateinit var loadingAnimator: ObjectAnimator
 
     var onClose: (() -> Unit)? = null
@@ -95,6 +96,7 @@ class PicWindowView @JvmOverloads constructor(
         tvStatus = findViewById(R.id.tv_pic_status)
         btnClose = findViewById(R.id.btn_pic_close)
         tvInfo = findViewById(R.id.tv_pic_info)
+        tvRate = findViewById(R.id.tv_pic_rate)
         btnClose.setOnClickListener {
             PicGenConfig.windowShow = false
             visibility = GONE
@@ -169,6 +171,16 @@ class PicWindowView @JvmOverloads constructor(
             tvInfo.visibility = VISIBLE
         } else {
             tvInfo.visibility = GONE
+        }
+    }
+
+    /** 左上角就绪率: 最近 20 页图片平均出现率, -1 无样本不显示 */
+    fun showReadyRate(rate: Int) {
+        if (rate >= 0) {
+            tvRate.text = "就绪率 $rate%"
+            tvRate.visibility = VISIBLE
+        } else {
+            tvRate.visibility = GONE
         }
     }
 
