@@ -610,11 +610,75 @@ object PicGenManager {
 
     private fun snapshotKnobs(): String = knobs()
 
+    // ---- 内置改进库: 历史改进措施沉淀为运行时可执行的动作, 由诊断信号触发, LLM 参与选择 ----
+    data class Diagnosis(
+        val signal: String,     //诊断信号描述
+        val facts: String       //支撑数据
+    )
+
+    /** 运行诊断: 从当前统计推导系统状态, 返回诊断列表(喂给 LLM 选处方) */
+    private fun diagnose(): List<Diagnosis> {
+        val out = ArrayList<Diagnosis>()
+        val rate = avgReadyRate()
+        val g = avgGenTimeMs()
+        //1. 慢性死亡渠道: 某模型平均耗时 >90s 仍参与
+        modelTimes.forEach { (k, q) ->
+            val avg = synchronized(q) { if (q.isEmpty()) 0L else q.sum() / q.size }
+            if (avg > 90_000L) out.add(Diagnosis("慢渠道活跃", "$k=${avg / 1000}s"))
+        }
+        //2. 生图远慢于翻页: 就绪率必然低
+        if (g > 0 && g > avgReadMs() * 3) out.add(Diagnosis("生图远慢于翻页", "G=${g / 1000}s vs R=${avgReadMs() / 1000}s"))
+        //3. 就绪率低迷
+        if (rate in 0..30) out.add(Diagnosis("就绪率低", "$rate%(${readyScoresCount()}样本)"))
+        //4. 失败页堆积
+        if (lastFailAt.size >= 3) out.add(Diagnosis("失败页堆积", "${lastFailAt.size}页"))
+        //5. 并发未用满
+        if (jobs.size < knobMaxConcurrent - 1 && lastPages.count { !isReady(it.first) } > jobs.size) {
+            out.add(Diagnosis("并发闲置", "jobs=${jobs.size}/${knobMaxConcurrent}"))
+        }
+        return out
+    }
+
+    /** 改进措施执行器: 按措施 ID 执行(全部来自历史成功改进, 参数带范围钳制) */
+    private fun executeMeasure(id: String, arg: Int): String {
+        return when (id) {
+            "disableSlowHost" -> {           //R01: 慢渠道快速禁用
+                omniHostFailStreak.forEach { (up, _) ->
+                    modelTimes["$up|"] ?: modelTimes.entries.firstOrNull { it.key.startsWith(up) }?.let { e ->
+                        val avg = synchronized(e.value) { if (e.value.isEmpty()) 0L else e.value.sum() / e.value.size }
+                        if (avg > arg * 1000L) {
+                            omniHostFailStreak[up] = OMNI_FAIL_STREAK_MAX
+                            omniHostDisabledUntil[up] = System.currentTimeMillis() + OMNI_DISABLE_MS
+                        }
+                    }
+                }
+                "禁用>=${arg}s的慢渠道"
+            }
+            "extendHorizon" -> {             //扩大预取视界
+                knobHorizonPad = (knobHorizonPad + arg).coerceIn(2, 10)
+                "视界pad→${knobHorizonPad}"
+            }
+            "shrinkBackoff" -> {             //缩短失败退避加速补图
+                knobBackoffSec = (knobBackoffSec - arg).coerceIn(20, 120)
+                "退避→${knobBackoffSec}s"
+            }
+            "fillMore" -> {                  //开容量填充
+                knobFill = 1; "容量填充开启"
+            }
+            "raiseConcurrent" -> {           //提并发
+                knobMaxConcurrent = (knobMaxConcurrent + arg).coerceIn(1, MAX_CONCURRENT)
+                "并发→${knobMaxConcurrent}"
+            }
+            else -> "未知措施$id"
+        }
+    }
+
     /**
      * 进化一步(每 3 分钟由循环调用):
-     * 1. 有就绪率样本时, 与上次对比: 变差 → 回滚上一组旋钮; 变好/持平 → 保留
-     * 2. 生成当前统计(旋钮/就绪率/R/G/模型耗时), 发给大模型请求调参 JSON
-     * 3. LLM 返回合法 JSON → 应用; 失败 → 本地爬山随机试探一步
+     * 1. 有就绪率样本时, 与上次对比: 变差 → 回滚上一组旋钮
+     * 2. 诊断当前系统状态 → 连同旋钮/统计发给 LLM
+     * 3. LLM 输出: 旋钮调参 JSON + 从内置改进库选择措施
+     * 4. 执行; LLM 不可用 → 按诊断信号本地执行默认处方
      */
     private suspend fun evolveStep() {
         val rate = avgReadyRate()
@@ -629,21 +693,24 @@ object PicGenManager {
             return
         }
         lastReadyRate = rate
-        //统计快照 → LLM
+        val diags = diagnose()
+        //统计快照 → LLM(含诊断)
         val models = modelTimes.entries.take(6).joinToString(", ") { (k, q) ->
             val avg = synchronized(q) { if (q.isEmpty()) 0L else q.sum() / q.size }
             "$k=${avg / 1000}s"
         }
-        val prompt = """你是移动阅读应用的图片预取调度优化器。根据以下运行数据调整调度参数, 目标: 最大化图片就绪率(阅读翻到页时图片已就绪的比例)。
+        val diagText = if (diags.isEmpty()) "无异常" else diags.joinToString("; ") { "${it.signal}(${it.facts})" }
+        val prompt = """你是移动阅读应用的图片预取调度优化器。根据诊断和运行数据, 输出改进措施。
 当前参数: ${knobs()}
-运行数据: 就绪率=$rate%(最近20页, 100%=翻页瞬间有图/50%=半页前出现/25%=半页后/0%=读完没图), 平均阅读=${avgReadMs() / 1000}s/页, 平均生图=${avgGenTimeMs() / 1000}s/张, 模型耗时[$models], 预取视界=${prefetchHorizon()}页
-可调参数(范围): maxConcurrent(1-5 并发生图任务数), horizonPad(2-10 预取视界加成页数), fill(0-1 是否空闲容量填充更远页), backoffSec(20-120 失败退避秒数)
-只输出一行 JSON, 不要解释: {"maxConcurrent":N,"horizonPad":N,"fill":0或1,"backoffSec":N}"""
+诊断: $diagText
+运行数据: 就绪率=$rate%, 平均阅读=${avgReadMs() / 1000}s/页, 平均生图=${avgGenTimeMs() / 1000}s/张, 模型耗时[$models], 失败页${lastFailAt.size}个, 进行中${jobs.size}任务
+可用措施: disableSlowHost(禁用慢渠道, arg=耗时阈值秒), extendHorizon(扩大视界, arg=页数), shrinkBackoff(缩短退避, arg=秒), fillMore(开容量填充), raiseConcurrent(提并发, arg=数量)
+输出一行 JSON: {"maxConcurrent":N,"horizonPad":N,"fill":0或1,"backoffSec":N,"measures":[{"id":"措施名","arg":N}]}"""
         var applied = false
         try {
             val resp = chatRace(prompt)
             if (resp != null) {
-                evoLog("LLM 咨询: 提问就绪率$rate% 旋钮[${knobs()}] → 回答: ${resp.take(500)}")
+                evoLog("LLM 咨询: 诊断[$diagText] → 回答: ${resp.take(500)}")
                 val jsonStr = Regex("\\{[^}]*\\}").find(resp)?.value
                 if (jsonStr != null) {
                     val obj = parseJson(jsonStr)
@@ -654,9 +721,17 @@ object PicGenManager {
                         val bs = obj.get("backoffSec")?.asInt ?: knobBackoffSec
                         lastKnobs = snapshotKnobs()
                         applyKnobs(mc, hp, fl, bs)
+                        //执行改进库措施
+                        val results = ArrayList<String>()
+                        obj.getAsJsonArray("measures")?.forEach { el ->
+                            val m = el.asJsonObject
+                            val id = m.get("id")?.asString ?: return@forEach
+                            val arg = m.get("arg")?.asInt ?: 0
+                            results.add(executeMeasure(id, arg))
+                        }
                         applied = true
-                        LogUtils.d(TAG, "进化: LLM调参 ${knobs()}(就绪率$rate%)")
-                        evoLog("进化应用: LLM调参后 ${knobs()}(就绪率$rate%)")
+                        LogUtils.d(TAG, "进化: LLM诊断调参 ${knobs()} + 措施[${results.joinToString(",")}](就绪率$rate%)")
+                        evoLog("进化应用: LLM调参 ${knobs()} + 措施[${results.joinToString(",")}](就绪率$rate%)")
                     }
                 }
             }
@@ -664,15 +739,29 @@ object PicGenManager {
             if (e is kotlinx.coroutines.CancellationException) throw e
         }
         if (!applied) {
-            //LLM 不可用: 本地爬山(小步随机试探)
+            //LLM 不可用: 按诊断信号执行本地默认处方
             lastKnobs = snapshotKnobs()
-            applyKnobs(
-                knobMaxConcurrent + listOf(-1, 0, 1).random(),
-                knobHorizonPad + listOf(-1, 0, 1).random(),
-                knobFill,
-                knobBackoffSec + listOf(-10, 0, 10).random()
-            )
-            LogUtils.d(TAG, "进化: 本地试探 ${knobs()}(就绪率$rate%)")
+            val done = ArrayList<String>()
+            for (d in diags) {
+                when (d.signal) {
+                    "慢渠道活跃" -> done.add(executeMeasure("disableSlowHost", 90))
+                    "就绪率低" -> { done.add(executeMeasure("extendHorizon", 2)); done.add(executeMeasure("shrinkBackoff", 15)) }
+                    "失败页堆积" -> done.add(executeMeasure("shrinkBackoff", 15))
+                    "并发闲置" -> done.add(executeMeasure("raiseConcurrent", 1))
+                    "生图远慢于翻页" -> done.add(executeMeasure("fillMore", 0))
+                }
+            }
+            if (done.isEmpty()) {
+                applyKnobs(
+                    knobMaxConcurrent + listOf(-1, 0, 1).random(),
+                    knobHorizonPad + listOf(-1, 0, 1).random(),
+                    knobFill,
+                    knobBackoffSec + listOf(-10, 0, 10).random()
+                )
+                done.add("爬山试探 ${knobs()}")
+            }
+            LogUtils.d(TAG, "进化: 本地处方[${done.joinToString(",")}](就绪率$rate%)")
+            evoLog("进化应用: 本地处方[${done.joinToString(",")}](就绪率$rate%)")
         }
     }
 
