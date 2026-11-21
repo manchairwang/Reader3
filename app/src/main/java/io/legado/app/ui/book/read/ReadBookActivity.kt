@@ -726,6 +726,18 @@ class ReadBookActivity : BaseReadBookActivity(),
                 handleKeyPage(PageDirection.NEXT, longPress)
                 return true
             }
+
+            //左右方向键翻页: 外接键盘/遥控器阅读用
+            //KEYCODE_ARROW_LEFT/RIGHT(2778/2779) 为 API34+ 常量, 此处用数值兼容低版本
+            KeyEvent.KEYCODE_DPAD_LEFT, 2778 -> {
+                handleKeyPage(PageDirection.PREV, longPress)
+                return true
+            }
+
+            KeyEvent.KEYCODE_DPAD_RIGHT, 2779 -> {
+                handleKeyPage(PageDirection.NEXT, longPress)
+                return true
+            }
         }
 
         return super.onKeyDown(keyCode, event)
