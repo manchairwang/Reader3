@@ -616,6 +616,7 @@ object PicGenManager {
         //就绪率反馈: 上次调整后变差 → 回滚
         if (rate in 0..100 && lastReadyRate in 0..100 && rate < lastReadyRate - 10 && lastKnobs.isNotEmpty()) {
             LogUtils.d(TAG, "进化: 就绪率$lastReadyRate%→$rate% 回滚旋钮[$lastKnobs]")
+            evoLog("进化回滚: 就绪率$lastReadyRate%→$rate%, 回滚旋钮[$lastKnobs] → 默认")
             //回滚=恢复默认, 下轮重新进化
             applyKnobs(MAX_CONCURRENT, 6, 1, 60)
             lastKnobs = ""
@@ -637,6 +638,7 @@ object PicGenManager {
         try {
             val resp = chatRace(prompt)
             if (resp != null) {
+                evoLog("LLM 咨询: 提问就绪率$rate% 旋钮[${knobs()}] → 回答: ${resp.take(500)}")
                 val jsonStr = Regex("\\{[^}]*\\}").find(resp)?.value
                 if (jsonStr != null) {
                     val obj = parseJson(jsonStr)
@@ -649,6 +651,7 @@ object PicGenManager {
                         applyKnobs(mc, hp, fl, bs)
                         applied = true
                         LogUtils.d(TAG, "进化: LLM调参 ${knobs()}(就绪率$rate%)")
+                        evoLog("进化应用: LLM调参后 ${knobs()}(就绪率$rate%)")
                     }
                 }
             }
@@ -673,6 +676,7 @@ object PicGenManager {
             while (true) {
                 kotlinx.coroutines.delay(3 * 60_000L)
                 if (!PicGenConfig.windowShow) continue
+                evoSnapshot()
                 if (readyScoresCount() < 5) continue  //样本不足不调
                 try { evolveStep() } catch (e: Exception) { /* 进化失败不影响阅读 */ }
                 saveStats()
@@ -681,6 +685,47 @@ object PicGenManager {
     }
 
     private fun readyScoresCount(): Int = synchronized(readyScores) { readyScores.size }
+
+    // ---- 进化日志: 运行数据+LLM 咨询结果持久化, 供外部工具(adb)读取分析 ----
+    //写在 external files dir(adb 可直接 pull): /sdcard/Android/data/io.legado.app.debug/files/picgen_evolution.log
+    //按天滚动保留最近 1MB; ZCode 定时读取用于整体改进
+    private val evoLogFile: File by lazy {
+        File(appCtx.getExternalFilesDir(null) ?: appCtx.filesDir, "picgen_evolution.log").apply {
+            parentFile?.mkdirs()
+        }
+    }
+
+    /** 追加一条进化日志(统计快照+LLM 输出/发现) */
+    private fun evoLog(entry: String) {
+        try {
+            if (evoLogFile.length() > 1_000_000L) {
+                evoLogFile.delete()  //超 1MB 清空重来(按需保留近期)
+            }
+            evoLogFile.appendText(
+                "[${java.text.SimpleDateFormat("MM-dd HH:mm:ss", java.util.Locale.US).format(java.util.Date())}] $entry\n"
+            )
+        } catch (e: Exception) {
+            //外部存储不可用静默跳过
+        }
+    }
+
+    /** 周期统计快照写入进化日志(每 10 分钟与进化循环同步) */
+    private fun evoSnapshot() {
+        val rate = avgReadyRate()
+        val models = modelTimes.entries.take(8).joinToString(", ") { (k, q) ->
+            val avg = synchronized(q) { if (q.isEmpty()) 0L else q.sum() / q.size }
+            "$k=${avg / 1000}s(n${q.size})"
+        }
+        val fails = lastFailAt.entries.joinToString(", ") { (k, v) ->
+            "距上次失败${(System.currentTimeMillis() - v) / 1000}s"
+        }
+        evoLog(
+            "统计: 就绪率=$rate%(${readyScoresCount()}样本) R=${avgReadMs() / 1000}s/页 G=${avgGenTimeMs() / 1000}s/张 " +
+                "视界=${prefetchHorizon()}页 旋钮[${knobs()}] size=$dynamicSizePx\n" +
+                "  模型耗时: $models\n" +
+                "  失败页: ${lastFailAt.size}个($fails)"
+        )
+    }
 
     // ---- 就绪率统计: 图片是否在阅读时间内出现(100/50/25/0 四档) ----
     //翻页时结算上一页: 翻到瞬间已就绪=100%; 读完一半前出现=50%;
