@@ -895,6 +895,7 @@ object PicGenManager {
     //无数据时 R/G 用保守默认值, 随记录积累自动收敛到真实节奏
     private var lastPages: List<Pair<String, String>> = emptyList()
     private val lastFailAt = ConcurrentHashMap<String, Long>()
+    private val lastFailBackoff = ConcurrentHashMap<String, Long>()  //页级指数退避(重排风暴防烧超时)
     private const val RETRY_BACKOFF_MS = 60_000L
     private const val DEFAULT_READ_MS = 8_000L
     private const val DEFAULT_GEN_MS = 30_000L
@@ -956,7 +957,7 @@ object PicGenManager {
             val (key, text) = pages[i]
             if (isReady(key)) { ready++; continue }
             if (jobs.containsKey(key)) continue
-            if (now - (lastFailAt[key] ?: 0L) < knobBackoffSec * 1000L) continue
+            if (now - (lastFailAt[key] ?: 0L) < (lastFailBackoff[key] ?: knobBackoffSec * 1000L)) continue
             if (active >= knobMaxConcurrent) break
             genFor(key, text); active++; scheduled++
         }
@@ -967,7 +968,7 @@ object PicGenManager {
             val text = page.second
             if (isReady(key)) continue
             if (jobs.containsKey(key)) continue
-            if (now - (lastFailAt[key] ?: 0L) < knobBackoffSec * 1000L) continue
+            if (now - (lastFailAt[key] ?: 0L) < (lastFailBackoff[key] ?: knobBackoffSec * 1000L)) continue
             if (active >= knobMaxConcurrent) break
             if (deadlineOk(i, active)) {
                 genFor(key, text); active++; scheduled++
@@ -981,7 +982,7 @@ object PicGenManager {
                 val text = page.second
                 if (isReady(key)) continue
                 if (jobs.containsKey(key)) continue
-                if (now - (lastFailAt[key] ?: 0L) < knobBackoffSec * 1000L) continue
+                if (now - (lastFailAt[key] ?: 0L) < (lastFailBackoff[key] ?: knobBackoffSec * 1000L)) continue
                 if (active >= knobMaxConcurrent - 1) break
                 if (i <= 1 || deadlineOk(i, active)) continue  //已在前面调度过
                 genFor(key, text); active++; scheduled++; skipped++
@@ -1063,6 +1064,14 @@ object PicGenManager {
     private fun recordModelTime(base: String, model: String, ms: Long) {
         val q = modelTimes.getOrPut("$base|$model") { ArrayDeque(5) }
         synchronized(q) {
+            //样本过期: 同渠道出现明显更快的新样本时, 丢弃旧的超时样本——
+            //服务重启后历史慢样本(实测 532s×5)还会陪跑禁用好渠道数轮, 保护误触发
+            if (ms < 30_000L) {
+                val it = q.iterator()
+                while (it.hasNext()) {
+                    if (it.next() > 90_000L) it.remove()
+                }
+            }
             q.addLast(ms)
             if (q.size > 5) q.removeFirst()
         }
@@ -1296,8 +1305,17 @@ object PicGenManager {
                     if (cost >= 5_000L) recordGenTime(cost, "失败")
                 }
                 if (e !is kotlinx.coroutines.CancellationException) {
-                    //失败退避: 记录失败时间, 定时重试循环在退避期后自动补图
-                    lastFailAt[cacheKey] = System.currentTimeMillis()
+                    //失败退避: 记录失败时间, 重试循环在退避期后自动补图;
+                    //3分钟内连续失败退避翻倍(封顶5min): 重排风暴每轮烧满115s超时堵住快渠道,
+                    //指数退避让快渠道(实测agnes 10s)腾槽先出图
+                    val prev = lastFailAt[cacheKey]
+                    val now = System.currentTimeMillis()
+                    val backoff = if (prev != null && now - prev < 3 * 60_000L) {
+                        ((lastFailBackoff[cacheKey] ?: knobBackoffSec * 1000L) * 2)
+                            .coerceAtMost(5 * 60_000L)
+                    } else knobBackoffSec * 1000L
+                    lastFailBackoff[cacheKey] = backoff
+                    lastFailAt[cacheKey] = now
                     val detail = "生图失败: ${e.message}\n页: ${pageText.take(50)}…\n渠道: " +
                         "agnes_cn=${PicGenConfig.channelAgnesCn} agnes_com=${PicGenConfig.channelAgnesCom} " +
                         "omni_win=${PicGenConfig.channelOmniWin} omni_cat=${PicGenConfig.channelOmniCat} " +
