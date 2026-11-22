@@ -1056,13 +1056,16 @@ object PicGenManager {
 
     // ---- 模型级调度：每(base, model) 最近 5 次生图耗时 → ETA 排序, 最快模型优先占用并发闸 ----
     private val modelTimes = ConcurrentHashMap<String, ArrayDeque<Long>>() //key "base|model"
+    private val modelSampleAt = ConcurrentHashMap<String, Long>()          //key 最新样本时间戳(数据新鲜度)
     private const val ETA_UNKNOWN_MS = 60_000L  //无实测数据模型的预估耗时(排在已知快模型之后)
 
     data class Quadruple<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 
     /** 记录一次(base, model)生图耗时(成功/真实慢失败都记, 秒回失败由调用方过滤) */
     private fun recordModelTime(base: String, model: String, ms: Long) {
-        val q = modelTimes.getOrPut("$base|$model") { ArrayDeque(5) }
+        val key = "$base|$model"
+        modelSampleAt[key] = System.currentTimeMillis()
+        val q = modelTimes.getOrPut(key) { ArrayDeque(5) }
         synchronized(q) {
             //样本过期: 同渠道出现明显更快的新样本时, 丢弃旧的超时样本——
             //服务重启后历史慢样本(实测 532s×5)还会陪跑禁用好渠道数轮, 保护误触发
@@ -1114,9 +1117,12 @@ object PicGenManager {
                     arr.forEach { e -> if (!e.isJsonNull) q.addLast(e.asLong) }
                     while (q.size > 5) q.removeFirst()
                 }
+                //恢复的样本标记为过期: 持久化的死样本(实测 532s×5)不得在新会话触发保护禁用,
+                //让渠道先试探, 新样本自然刷新(修复 qwen 重启后仍被历史永久禁用的死锁)
+                modelSampleAt[k] = 0L
             }
             obj.getAsJsonArray("reads")?.forEach { e -> if (!e.isJsonNull) recordPageRead(e.asLong) }
-            LogUtils.d(TAG, "统计恢复: 模型${modelTimes.size}组(阅读${readTimes.size}样本)")
+            LogUtils.d(TAG, "统计恢复: 模型${modelTimes.size}组(阅读${readTimes.size}样本, 全部标记过期待试探)")
         } catch (e: Exception) {
             //坏档直接弃用
         }
@@ -1814,11 +1820,14 @@ object PicGenManager {
         val c = combo("local", base, "")
         if (!comboOk(c)) return null
         //本地慢死保护: 单 GPU 排队会把整场竞速拖到超时(实测 qwen 挂后 519s/594s 超时×N),
-        //本地模型平均耗时>90s 时退出竞速 10 分钟, 由云端渠道接管
+        //本地模型平均耗时>90s 且数据新鲜(5分钟内有样本)时退出竞速;
+        //数据过期(服务可能已恢复)必须允许试探——否则保护挡在记录之前,
+        //死样本(实测 532s×5 持久化)永不消退, qwen 被自己的历史永久禁用
         val localAvg = modelTimes.entries.firstOrNull { it.key.startsWith("local") }?.let {
             synchronized(it.value) { if (it.value.isEmpty()) 0L else it.value.sum() / it.value.size }
         } ?: 0L
-        if (localAvg > 90_000L) return null
+        val localSampleFresh = System.currentTimeMillis() - (modelSampleAt["local|qwen-sdcpp"] ?: 0L) < 5 * 60_000L
+        if (localAvg > 90_000L && localSampleFresh) return null
         val t0 = System.currentTimeMillis()
         return try {
             //OpenAI 兼容格式优先: sdcpp 系服务不认 size/response_format 而用默认超大尺寸导致超时,
