@@ -533,10 +533,17 @@ object PicGenManager {
 
     /** key 管理对话框检测：模型发现 + 摘要模型实测，返回结果描述 */
     suspend fun testService(siteKey: String, token: String): String {
-        //候选 key：用户输入的 key 优先，随后轮换该站全部内置 key（agns 免费站常被风控，
-        //第一个 key 403 不代表服务不可用，必须挨个试）
+        //候选 key：用户输入的 key 优先，随后该站全部用户 key + 内置 key 逐个试——
+        //多行 key 中部分失效(实测 NIM 6个key里2个403)不代表服务不可用, 必须挨个试
         val candidateTokens = buildList {
             if (token.isNotBlank()) add(token)
+            when (siteKey) {
+                "agnes_cn" -> addAll(userKeys(PicGenConfig.agnesKeysCn))
+                "agnes_com" -> addAll(userKeys(PicGenConfig.agnesKeysCom))
+                "sensenova_cn" -> addAll(userKeys(PicGenConfig.sensenovaKeysCn))
+                "sensenova_com" -> addAll(userKeys(PicGenConfig.sensenovaKeysCom))
+                "nim" -> addAll(userKeys(PicGenConfig.nimKeys))
+            }
             if (siteKey == "agnes_cn" || siteKey == "agnes_com") {
                 addAll(PicGenChannels.AGNES_SITES.first { it.key == siteKey }.tokens)
             }
