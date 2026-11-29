@@ -157,9 +157,47 @@ object PicGenManager {
         }
     }
 
-    /** PicGen 专用 HTTP client: 共享连接池, DNS 带域名→IP 回退 */
-    private val picHttpClient by lazy {
-        okHttpClient.newBuilder().dns(fallbackDns).build()
+    // ---- 境外站代理: 模拟器直连境外站(.ai/.com)被污染返回假响应(实测 sensenova.ai chat 假404),
+    // win 上 v2rayN 走系统代理所以正常; 模拟器/app 不读系统代理必须显式指定 ----
+    //代理可达性自适应: 探活失败(未开局域网共享/非模拟器环境)自动退回直连
+    private val PROXY_HOST = "192.168.1.27"
+    private val PROXY_PORT = 10808
+    @Volatile
+    private var proxyUsable: Boolean? = null   //null=未探测
+
+    private suspend fun proxyAvailable(): Boolean {
+        proxyUsable?.let { return it }
+        val ok = probeHttp("http://$PROXY_HOST:$PROXY_PORT", null)
+        proxyUsable = ok
+        LogUtils.d(TAG, "win代理探测($PROXY_HOST:$PROXY_PORT): ${if (ok) "可用" else "不可用(直连)"}")
+        return ok
+    }
+
+    //需要走代理的境外站(直连被污染); 国内站(.cn)直连
+    private val proxiedHosts = setOf(
+        "token.sensenova.ai", "integrate.api.nvidia.com", "apihub.agnes-ai.com"
+    )
+
+    /** PicGen 专用 HTTP client: DNS 带域名→IP 回退; 境外站经 win v2ray 代理(可用时) */
+    private fun buildPicClient(useProxy: Boolean): okhttp3.OkHttpClient {
+        val b = okHttpClient.newBuilder().dns(fallbackDns)
+        if (useProxy) {
+            b.proxy(java.net.Proxy(java.net.Proxy.Type.HTTP, java.net.InetSocketAddress(PROXY_HOST, PROXY_PORT)))
+        }
+        return b.build()
+    }
+
+    private val directClient by lazy { buildPicClient(false) }
+    private val proxyClient by lazy { buildPicClient(true) }
+
+    /** 按目标 host 选 client: 境外站且代理可达 → 代理 client; 其余直连 */
+    private suspend fun clientFor(url: String): okhttp3.OkHttpClient {
+        val host = try {
+            java.net.URI(url).host ?: ""
+        } catch (e: Exception) {
+            ""
+        }
+        return if (host in proxiedHosts && proxyAvailable()) proxyClient else directClient
     }
 
     /** 探测一个 HTTP 地址：任何响应（含 5xx）都视为服务存在；401/403 为 key 无效，生图同样会失败，视为不可达 */
@@ -168,7 +206,7 @@ object PicGenManager {
             withTimeoutOrNull(8_000L) {
                 val builder = Request.Builder().url(url)
                 if (token != null) builder.header("Authorization", "Bearer $token")
-                picHttpClient.newCall(builder.build()).execute().use { it.code !in 401..403 }
+                clientFor(url).newCall(builder.build()).execute().use { it.code !in 401..403 }
             } ?: false
         } catch (e: Exception) {
             false
@@ -350,7 +388,7 @@ object PicGenManager {
                             val req = Request.Builder().url("${c.base}/v1/models")
                                 .header("Authorization", "Bearer ${c.token}")
                                 .build()
-                            picHttpClient.newCall(req).execute().use { it.isSuccessful }
+                            clientFor("${c.base}/v1/models").newCall(req).execute().use { it.isSuccessful }
                         } == true
                         if (reachable) comboRecovered(c) else comboProbeFail(c)
                     } catch (e: Exception) {
@@ -467,7 +505,7 @@ object PicGenManager {
                 val req = Request.Builder().url("$base/v1/models")
                     .header("Authorization", "Bearer $token")
                     .build()
-                picHttpClient.newCall(req).execute().use { resp ->
+                clientFor("$base/v1/models").newCall(req).execute().use { resp ->
                     code = resp.code
                     if (resp.isSuccessful) resp.body?.string() else null
                 }
@@ -1590,8 +1628,12 @@ object PicGenManager {
             val data = withTimeoutOrNull(CHAT_TIMEOUT_MS) {
                 postJsonRequest("$base/v1/chat/completions", body, token)
             } ?: return "超时"
-            val obj = parseJson(data) ?: return "响应解析失败"
-            val choices = obj.getAsJsonArray("choices") ?: return "无choices"
+            val obj = parseJson(data) ?: return "响应解析失败: ${data.take(120)}"
+            val choices = obj.getAsJsonArray("choices") ?: run {
+                //非200响应体进进化日志: 排查模拟器与直连环境差异(实测 com 站模拟器内404而直连200)
+                evoLog("testChat 404详情: $base $model → ${data.take(200)}")
+                return "无choices(${data.take(60)})"
+            }
             val message = choices[0]?.asJsonObject?.getAsJsonObject("message")
             val text = message?.get("content")?.takeIf { !it.isJsonNull }?.asString
             //DeepSeek 等推理型模型把内容放在 reasoning_content，HTTP 200 即视为服务可用
@@ -1607,6 +1649,8 @@ object PicGenManager {
             }
         } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException) throw e
+            //非200异常(HTTP 404等)消息进进化日志, 排查环境差异
+            evoLog("testChat 异常: $base $model → ${e.message}")
             e.message ?: e.javaClass.simpleName
         }
     }
@@ -2013,7 +2057,7 @@ object PicGenManager {
         val request = builder.build()
         rateGate(url)
         semaphoreFor(url).withPermit {
-            picHttpClient.newBuilder()
+            clientFor(url).newBuilder()
                 .callTimeout(IMG_TIMEOUT_MS, TimeUnit.MILLISECONDS)
                 .readTimeout(IMG_TIMEOUT_MS, TimeUnit.MILLISECONDS)
                 .build()
@@ -2026,7 +2070,7 @@ object PicGenManager {
 
     private suspend fun fetchBytes(url: String): ByteArray {
         val request = Request.Builder().url(url).build()
-        picHttpClient.newCall(request).execute().use { response ->
+        clientFor(url).newCall(request).execute().use { response ->
             if (!response.isSuccessful) throw IllegalStateException("HTTP ${response.code}")
             return response.body?.bytes() ?: throw IllegalStateException("空响应")
         }
