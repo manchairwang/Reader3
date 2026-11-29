@@ -2260,7 +2260,18 @@ object PicGenManager {
         withContext(Dispatchers.Main) { onStatus?.invoke(key, s) }
     }
 
-    fun cachedBitmap(cacheKey: String): Bitmap? = memCache.get(cacheKey)
+    /** UI 取图: 内存优先, 磁盘回退(回填内存)——否则重启后/内存LRU挤出后,
+     * 磁盘明明有图却转圈重新生成(用户实测: 马赛克里能看到图, 窗口却空白) */
+    fun cachedBitmap(cacheKey: String): Bitmap? {
+        memCache.get(cacheKey)?.let { return it }
+        val file = File(cacheDir, "$cacheKey.png")
+        if (!file.exists()) return null
+        return try {
+            decodeFile(file)?.also { memCache.put(cacheKey, it) }
+        } catch (e: Exception) {
+            null
+        }
+    }
 
     /** 生图任务表占用数量（预读放量用） */
     fun isBusy(threshold: Int): Boolean = jobs.size >= threshold
