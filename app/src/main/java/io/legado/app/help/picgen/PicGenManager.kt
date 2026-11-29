@@ -128,13 +128,42 @@ object PicGenManager {
         }
     }
 
+    // ---- DNS 回退: 域名解析失败(模拟器DNS污染/运营商劫持)时回退内置IP ----
+    //TLS SNI/证书校验仍用原域名, 安全不受影响; 全部 PicGen 请求自动生效
+    private val fallbackDns = object : okhttp3.Dns {
+        private val ipFallback = mapOf(
+            "token.sensenova.ai" to "202.122.157.107",
+            "token.sensenova.cn" to "180.184.249.196",
+            "api.agnes-ai.cn" to "60.9.4.76"
+        )
+        override fun lookup(hostname: String): List<java.net.InetAddress> {
+            return try {
+                okhttp3.Dns.SYSTEM.lookup(hostname)
+            } catch (e: java.net.UnknownHostException) {
+                //DNS 解析失败 → 内置 IP 兜底(已知站点); 未知域名仍抛错
+                ipFallback[hostname]?.let { ip ->
+                    try {
+                        listOf(java.net.InetAddress.getByName(ip))
+                    } catch (e2: Exception) {
+                        throw e
+                    }
+                } ?: throw e
+            }
+        }
+    }
+
+    /** PicGen 专用 HTTP client: 共享连接池, DNS 带域名→IP 回退 */
+    private val picHttpClient by lazy {
+        okHttpClient.newBuilder().dns(fallbackDns).build()
+    }
+
     /** 探测一个 HTTP 地址：任何响应（含 5xx）都视为服务存在；401/403 为 key 无效，生图同样会失败，视为不可达 */
     private suspend fun probeHttp(url: String, token: String?): Boolean {
         return try {
             withTimeoutOrNull(8_000L) {
                 val builder = Request.Builder().url(url)
                 if (token != null) builder.header("Authorization", "Bearer $token")
-                okHttpClient.newCall(builder.build()).execute().use { it.code !in 401..403 }
+                picHttpClient.newCall(builder.build()).execute().use { it.code !in 401..403 }
             } ?: false
         } catch (e: Exception) {
             false
@@ -316,7 +345,7 @@ object PicGenManager {
                             val req = Request.Builder().url("${c.base}/v1/models")
                                 .header("Authorization", "Bearer ${c.token}")
                                 .build()
-                            okHttpClient.newCall(req).execute().use { it.isSuccessful }
+                            picHttpClient.newCall(req).execute().use { it.isSuccessful }
                         } == true
                         if (reachable) comboRecovered(c) else comboProbeFail(c)
                     } catch (e: Exception) {
@@ -433,7 +462,7 @@ object PicGenManager {
                 val req = Request.Builder().url("$base/v1/models")
                     .header("Authorization", "Bearer $token")
                     .build()
-                okHttpClient.newCall(req).execute().use { resp ->
+                picHttpClient.newCall(req).execute().use { resp ->
                     code = resp.code
                     if (resp.isSuccessful) resp.body?.string() else null
                 }
@@ -511,6 +540,9 @@ object PicGenManager {
         var lastFail: String? = null
         for (tk in candidateTokens) {
             val r = testServiceOnce(siteKey, tk)
+            //检测结果进 logcat+进化日志: 弹窗文案外部工具看不到, 排查模拟器网络问题时必须
+            LogUtils.d(TAG, "服务检测[$siteKey key ${tk.takeLast(6)}]: $r")
+            evoLog("服务检测[$siteKey]: $r")
             if (r.contains("✓")) return r
             lastFail = r
         }
@@ -1954,7 +1986,7 @@ object PicGenManager {
         val request = builder.build()
         rateGate(url)
         semaphoreFor(url).withPermit {
-            okHttpClient.newBuilder()
+            picHttpClient.newBuilder()
                 .callTimeout(IMG_TIMEOUT_MS, TimeUnit.MILLISECONDS)
                 .readTimeout(IMG_TIMEOUT_MS, TimeUnit.MILLISECONDS)
                 .build()
@@ -1967,7 +1999,7 @@ object PicGenManager {
 
     private suspend fun fetchBytes(url: String): ByteArray {
         val request = Request.Builder().url(url).build()
-        okHttpClient.newCall(request).execute().use { response ->
+        picHttpClient.newCall(request).execute().use { response ->
             if (!response.isSuccessful) throw IllegalStateException("HTTP ${response.code}")
             return response.body?.bytes() ?: throw IllegalStateException("空响应")
         }
