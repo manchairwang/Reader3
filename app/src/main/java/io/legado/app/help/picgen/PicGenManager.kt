@@ -197,7 +197,10 @@ object PicGenManager {
         } catch (e: Exception) {
             ""
         }
-        return if (host in proxiedHosts && proxyAvailable()) proxyClient else directClient
+        val viaProxy = host in proxiedHosts && proxyAvailable()
+        //路由决策可观测: 排查"app 内仍 404"类问题必须知道实际走了哪条路
+        LogUtils.d(TAG, "http路由: $host → ${if (viaProxy) "proxy($PROXY_HOST:$PROXY_PORT)" else "direct"}")
+        return if (viaProxy) proxyClient else directClient
     }
 
     /** 探测一个 HTTP 地址：任何响应（含 5xx）都视为服务存在；401/403 为 key 无效，生图同样会失败，视为不可达 */
@@ -2062,7 +2065,11 @@ object PicGenManager {
                 .readTimeout(IMG_TIMEOUT_MS, TimeUnit.MILLISECONDS)
                 .build()
                 .newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) throw IllegalStateException("HTTP ${response.code}")
+                    //非200带响应体抛出: "model is not found"(假404劫持/幽灵模型)与其它错误可区分
+                    if (!response.isSuccessful) {
+                        val errBody = try { response.body?.string()?.take(120) } catch (e: Exception) { "" }
+                        throw IllegalStateException("HTTP ${response.code} $errBody")
+                    }
                     return response.body?.string() ?: throw IllegalStateException("空响应")
                 }
         }
