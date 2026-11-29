@@ -1046,9 +1046,12 @@ object PicGenManager {
         var active = jobs.size
 
         //排序辅助: 页距离 i(0=当前页), 截止判据
+        //排队等待按在途任务数估(原 active>=上限才算排队——5槽跑1个也按无排队, ETA严重低估);
+        //G 用成功样本均值优先(慢失败样本会把均值抬到 45s+, 截止窗收缩到 8 页外, 快速阅读时全不排)
         fun deadlineOk(dist: Int, active: Int): Boolean {
-            val queueWait = if (active >= MAX_CONCURRENT) G else 0L
-            val readyIn = queueWait + G
+            val g = successGenTimeMs().takeIf { it > 0 } ?: G
+            val queueWait = active.coerceAtLeast(0) * g / 2   //每在途任务按半张图估排队
+            val readyIn = queueWait + g
             return readyIn <= dist * R
         }
 
@@ -1084,7 +1087,8 @@ object PicGenManager {
                 if (jobs.containsKey(key)) continue
                 if (now - (lastFailAt[key] ?: 0L) < (lastFailBackoff[key] ?: knobBackoffSec * 1000L)) continue
                 if (active >= knobMaxConcurrent - 1) break
-                if (i <= 1 || deadlineOk(i, active)) continue  //已在前面调度过
+                //近页(i<=3)无条件填充: 读者马上要看, 迟到也比不排强(原按截止过滤, 快速阅读时全不排)
+                if (i <= 3 || deadlineOk(i, active)) continue  //满足截止的已在第二优先级排过
                 genFor(key, text); active++; scheduled++; skipped++
             }
         }
@@ -1118,6 +1122,12 @@ object PicGenManager {
             if (genTimes.size > 6) genTimes.removeFirst()
         }
         LogUtils.d(TAG, "gen time: ${ms}ms via $source size=$dynamicSizePx")
+    }
+
+    /** 记录一次成功生图耗时(截止判据专用, 不掺失败样本) */
+    private fun recordSuccess(ms: Long, source: String) {
+        recordGenTime(ms, source)
+        recordSuccessGenTime(ms)
     }
 
     /** 按组合记录最近 10 次耗时（base+token 维度，竞速各组合在 imageOpenai/localTxt2Img 成功处调用） */
@@ -1314,6 +1324,21 @@ object PicGenManager {
         }
     }
 
+    //成功样本单独窗口: 截止判据用成功均值(慢失败样本会把 avgGenTimeMs 抬到 45s+,
+    //快速阅读(R=6s)时截止窗收缩到 8 页外, 视界内全不排, 就绪率崩 0)
+    private val successGenTimes = ArrayDeque<Long>(6)
+    private fun recordSuccessGenTime(ms: Long) {
+        synchronized(genTimesMutex) {
+            successGenTimes.addLast(ms)
+            if (successGenTimes.size > 6) successGenTimes.removeFirst()
+        }
+    }
+
+    /** 近期成功生图均值, 无样本返回 0 */
+    private fun successGenTimeMs(): Long = synchronized(genTimesMutex) {
+        if (successGenTimes.isEmpty()) 0L else successGenTimes.sum() / successGenTimes.size
+    }
+
     /**
      * 动态分辨率决策：综合 就绪度 + 近期耗时
      * - 全部就绪 且 均耗时快(≤FAST_MS)  → 维持高档（够快，质量优先）
@@ -1395,8 +1420,8 @@ object PicGenManager {
                 if (isBlackImage(bytes)) {
                     throw IllegalStateException("生图返回全黑图")
                 }
-                //记录本次生图耗时（滑动窗口，供动态分辨率决策）
-                recordGenTime(System.currentTimeMillis() - t0, source)
+                //记录本次生图耗时（滑动窗口，供动态分辨率决策+截止判据）
+                recordSuccess(System.currentTimeMillis() - t0, source)
                 genInfoCache[cacheKey] = "$source\n$prompt"
                 val bmp = decodeBytes(bytes) ?: throw IllegalStateException("图片解码失败")
                 file.writeBytes(bytes)
