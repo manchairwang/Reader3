@@ -788,24 +788,30 @@ object PicGenManager {
      */
     private suspend fun evolveStep() {
         val rate = avgReadyRate()
-        //就绪率反馈: 上次调整后变差 → 回滚
-        if (rate in 0..100 && lastReadyRate in 0..100 && rate < lastReadyRate - 10 && lastKnobs.isNotEmpty()) {
-            LogUtils.d(TAG, "进化: 就绪率$lastReadyRate%→$rate% 回滚旋钮[$lastKnobs]")
-            evoLog("进化回滚: 就绪率$lastReadyRate%→$rate%, 回滚旋钮[$lastKnobs] → 默认")
-            //回滚=恢复默认, 下轮重新进化
-            applyKnobs(MAX_CONCURRENT, 6, 1, 60)
-            lastKnobs = ""
-            lastReadyRate = rate
-            return
-        }
-        lastReadyRate = rate
         val diags = diagnose()
-        //统计快照 → LLM(含诊断)
+        val diagText = if (diags.isEmpty()) "无异常" else diags.joinToString("; ") { "${it.signal}(${it.facts})" }
+
+        // ---- 第一层: 策略自进化(StrategyEvolver, 独立策略库+A/B评估) ----
+        //优先于 LLM: 策略库记录了本环境实测最优参数组合, 重启即复用;
+        //LLM 咨询继续作为第二层记录(诊断+运行数据+回答进进化日志, 供 ZCode 分析)
+        try {
+            val next = StrategyEvolver.evolve(rate, diagText)
+            if (next != null) {
+                applyKnobs(next.maxConcurrent, next.horizonPad, next.fill, next.backoffSec)
+                lastKnobs = snapshotKnobs()
+                evoLog("进化应用: 策略库[${next.key()}] (就绪率$rate%, 诊断[$diagText])")
+                LogUtils.d(TAG, "进化: 策略库应用 ${next.key()} (就绪率$rate%)")
+            }
+        } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+        }
+
+        // ---- 第二层: LLM 咨询(记录为主, 措施仍可执行) ----
+        lastReadyRate = rate
         val models = modelTimes.entries.take(6).joinToString(", ") { (k, q) ->
             val avg = synchronized(q) { if (q.isEmpty()) 0L else q.sum() / q.size }
             "$k=${avg / 1000}s"
         }
-        val diagText = if (diags.isEmpty()) "无异常" else diags.joinToString("; ") { "${it.signal}(${it.facts})" }
         val prompt = """你是移动阅读应用的图片预取调度优化器。根据诊断和运行数据, 输出改进措施。
 当前参数: ${knobs()}
 诊断: $diagText
