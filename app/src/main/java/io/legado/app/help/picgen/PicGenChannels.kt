@@ -79,7 +79,8 @@ object PicGenChannels {
     val NIM_CHAT_MODELS = listOf(
         "nvidia/mistralai/mistral-large-4-1t-a52b",
         "nvidia/nvidia/nemotron-3.5-bolt-e4b",
-        "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b"
+        "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b",
+        "nvidia/stepfun-ai/step-5-preview"
     )
 
     //omniroute 网关: cat 域名+tailscale IP 双候选(部分安卓 ROM MagicDNS 域名解析不稳, IP 直连兜底)
