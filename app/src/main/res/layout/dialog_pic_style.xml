@@ -54,35 +54,36 @@
         android:paddingHorizontal="4dp"
         android:clipToPadding="false" />
 
+    <!-- 确定/取消按钮栏: 与外部配置窗口(阅读样式等)统一样式 -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="4dp"
-        android:orientation="horizontal">
-
-        <Space
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1" />
+        android:orientation="horizontal"
+        android:paddingHorizontal="16dp"
+        android:paddingVertical="10dp">
 
         <TextView
             android:id="@+id/tv_cancel"
-            android:layout_width="wrap_content"
+            android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_marginRight="16dp"
+            android:layout_weight="1"
+            android:gravity="center"
             android:padding="12dp"
+            android:background="?attr/selectableItemBackground"
             android:text="@string/cancel"
-            android:textColor="@color/secondaryText"
-            tools:ignore="RtlHardcoded" />
+            android:textSize="16sp" />
 
-        <io.legado.app.ui.widget.text.AccentTextView
+        <TextView
             android:id="@+id/tv_ok"
-            android:layout_width="wrap_content"
+            android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_marginRight="16dp"
+            android:layout_weight="1"
+            android:gravity="center"
             android:padding="12dp"
+            android:background="?attr/selectableItemBackground"
             android:text="@string/ok"
-            tools:ignore="RtlHardcoded" />
+            android:textSize="16sp" />
 
     </LinearLayout>
 
