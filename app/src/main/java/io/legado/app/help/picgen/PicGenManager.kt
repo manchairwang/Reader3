@@ -2171,25 +2171,43 @@ object PicGenManager {
         val request = builder.build()
         rateGate(url)
         semaphoreFor(url).withPermit {
-            clientFor(url).newBuilder()
-                .callTimeout(IMG_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-                .readTimeout(IMG_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-                .build()
-                .newCall(request).execute().use { response ->
-                    //非200带响应体抛出: "model is not found"(假404劫持/幽灵模型)与其它错误可区分
-                    if (!response.isSuccessful) {
-                        val errBody = try { response.body?.string()?.take(120) } catch (e: Exception) { "" }
-                        //诊断: 404+model not found 但 PC 同请求 200 → 记响应头找劫持特征
-                        if (response.code == 404) {
-                            val hdrs = response.headers.names().joinToString(", ")
-                            val srv = response.header("server") ?: "-"
-                            LogUtils.d(TAG, "404诊断: $url server=$srv headers=[$hdrs] err=$errBody")
-                            LogUtils.d(TAG, "404请求体: ${json.take(80)} auth=…${(token ?: "").takeLast(6)}")
-                        }
-                        throw IllegalStateException("HTTP ${response.code} $errBody")
-                    }
-                    return response.body?.string() ?: throw IllegalStateException("空响应")
+            val doCall: (okhttp3.OkHttpClient) -> okhttp3.Response = { cl ->
+                cl.newBuilder()
+                    .callTimeout(IMG_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                    .readTimeout(IMG_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                    .build()
+                    .newCall(request).execute()
+            }
+            val client = clientFor(url)
+            var response = doCall(client)
+            //404 且响应像 "model is not found": 连接池可能复用了首建时被污染的 TLS 会话
+            //(模拟器实测: 同IP同key同body, app内连续404而PC真OkHttp新进程200; GET /v1/models 却 200)
+            //用全新 client(无连接池, 强制新 TLS 握手)重试一次
+            if (response.code == 404) {
+                val retryBody = runCatching { response.body?.string()?.take(120) }.getOrDefault("")
+                response.close()
+                LogUtils.d(TAG, "404重试(新连接): $url err=$retryBody")
+                val fresh = client.newBuilder()
+                    .connectionPool(okhttp3.ConnectionPool(0, 1, TimeUnit.NANOSECONDS))
+                    .callTimeout(IMG_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                    .readTimeout(IMG_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                    .build()
+                response = doCall(fresh)
+                if (!response.isSuccessful) {
+                    val errBody = try { response.body?.string()?.take(120) } catch (e: Exception) { "" }
+                    LogUtils.d(TAG, "404诊断(重试后): $url err=$errBody")
+                    response.close()
+                    throw IllegalStateException("HTTP 404 $errBody")
                 }
+            }
+            response.use {
+                if (!it.isSuccessful) {
+                    val errBody = try { it.body?.string()?.take(120) } catch (e: Exception) { "" }
+                    LogUtils.d(TAG, "404诊断: $url err=$errBody")
+                    throw IllegalStateException("HTTP ${it.code} $errBody")
+                }
+                return it.body?.string() ?: throw IllegalStateException("空响应")
+            }
         }
     }
 
