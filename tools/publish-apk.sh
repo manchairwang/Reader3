@@ -3,7 +3,7 @@
 # 用法: tools/publish-apk.sh [版本号]  (缺省从 app/build.gradle 取)
 set -e
 VER="${1:-$(grep -oP 'def version = "\K[0-9.]+' app/build.gradle)}"
-SRC="D:/Prj/ReaderWithPic/Reader3Pic/app/build/outputs/apk/app/debug/legado_app_${VER}.apk"
+SRC=$(ls -t "D:/Prj/ReaderWithPic/Reader3Pic/app/build/outputs/apk/app/debug/legado_app_${VER}."*.apk 2>/dev/null | head -1)
 DEST_DIR='W:/Others/Incoming/PRJ/Reader3pic'
 HIST_DIR="$DEST_DIR/History"
 DEST="$DEST_DIR/Reader3Pic_Android_${VER}.apk"
