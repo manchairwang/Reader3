@@ -129,17 +129,28 @@ object PicGenManager {
         }
     }
 
-    // ---- DNS 回退: 先用系统解析, 连接失败(污染/劫持)时 OkHttp 自动尝试追加的内置 IP ----
-    //返回 [系统解析结果..., 内置IP] 地址列表, OkHttp 连接逐个尝试——
-    //模拟器 DNS 污染返回假 IP 连不上 → 自动试内置真 IP; TLS SNI/证书仍用原域名, 安全不受影响
+    // ---- DNS 回退: 已知污染域名内置真IP优先, 其余先用系统解析, 失败再补内置 IP ----
+    //手机实测: token.sensenova.* 被运营商 DNS 污染到假 IP, 且 unsafeHostnameVerifier 放行
+    //假服务器自签证书 → 真实格式的假 404 "model is not found"(PC 同 key 同请求 200)。
+    //内置 IP 放前面直接连真服务器; 若内置 IP 过期, OkHttp 会自动再试系统解析结果
     private val fallbackDns = object : okhttp3.Dns {
-        private val ipFallback = mapOf(
+        private val ipPriority = mapOf(
             "token.sensenova.ai" to "202.122.157.107",
-            "token.sensenova.cn" to "180.184.249.196",
+            "token.sensenova.cn" to "180.184.249.196"
+        )
+        private val ipFallback = mapOf(
             "api.agnes-ai.cn" to "60.9.4.76",
             "integrate.api.nvidia.com" to "18.245.199.98"
         )
         override fun lookup(hostname: String): List<java.net.InetAddress> {
+            //已知污染域名: 内置真 IP 优先, 系统解析(可能被污染)排后仍保留作冗余
+            val priority = ipPriority[hostname]?.let { ip ->
+                try {
+                    listOf(java.net.InetAddress.getByName(ip))
+                } catch (e: Exception) {
+                    emptyList()
+                }
+            } ?: emptyList()
             val system = try {
                 okhttp3.Dns.SYSTEM.lookup(hostname)
             } catch (e: java.net.UnknownHostException) {
@@ -152,7 +163,7 @@ object PicGenManager {
                     emptyList()
                 }
             } ?: emptyList()
-            val merged = system + fallback
+            val merged = priority + system + fallback
             if (merged.isEmpty()) throw java.net.UnknownHostException(hostname)
             return merged
         }
