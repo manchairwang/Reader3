@@ -275,6 +275,7 @@ object PicGenManager {
         //记录 mybestvision 可用性(供诊断/日志)
         mbvAvailableHosts.clear()
         mbvAvailableHosts.putAll(mbvStatus)
+        LogUtils.d(TAG, "mybestvision检测: win=${mbvStatus["win"] ?: "未测"} cat=${mbvStatus["cat"] ?: "未测"} (models列表含mybestvision=可用)")
         PicGenConfig.omniWinReachable = winTs || winLocal
         PicGenConfig.omniCatReachable = cat
         //win/cat 网关任一可达即参与生图(mybestvision)，都可用则都启用
@@ -1935,13 +1936,16 @@ object PicGenManager {
         //(mybestvision win 实测 6.4s 出图, 8s 延迟=胜出后 schnell 根本不起跑, 省配额;
         // 但 mybestvision 全卡死时 schnell 8s 后仍在同一场竞速内兜底——
         // 1.2.85 的两轮串行是错的: 第一轮卡住时外层 RACE_TIMEOUT 到点, schnell 永远轮不到)
+        //探活已确认该 host 无 mybestvision 时, 其 mbv 任务不排(models 列表不含=上游未挂载)
         val mbvTasks = ArrayList<suspend () -> Pair<ByteArray, String>?>()
         val schnellTasks = ArrayList<suspend () -> Pair<ByteArray, String>?>()
         for (host in PicGenChannels.OMNI_HOSTS) {
             if (host.name == "win-local") continue
             val chOn = if (host.name == "cat") PicGenConfig.channelOmniCat else PicGenConfig.channelOmniWin
             if (!chOn || !hostReachable(host) || !omniHostAlive(host.name)) continue
+            val mbvOk = mbvAvailableHosts[host.name] != false  //未检测过按可用处理
             for (m in PicGenChannels.OMNI_IMAGE_MODELS) {
+                if (m == "mybestvision" && !mbvOk) continue
                 val task: suspend () -> Pair<ByteArray, String>? = {
                     omniOnce(host.base, host.token, host.name, m, prompt)
                 }
@@ -1995,11 +1999,17 @@ object PicGenManager {
             recordSuccess(rkey)
             omniHostFailStreak.remove(hostName)
             omniLastSuccessAt = System.currentTimeMillis()
+            if (model == "mybestvision") mbvAvailableHosts[hostName] = true  //真实成功=上游已挂载, 立即反馈调度
             recordModelTime(hostName, model, System.currentTimeMillis() - t0)
             item.first to "${model}@${hostName}"
         } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException) throw e
             recordFailure(rkey)
+            //"model is not found" = 该网关没挂载此模型, 立即标记供调度剔除(不等下一轮探活)
+            if (model == "mybestvision" && e.message?.contains("not found") == true) {
+                mbvAvailableHosts[hostName] = false
+                LogUtils.d(TAG, "omni $hostName 未挂载 mybestvision, 后续调度剔除")
+            }
             val cost = System.currentTimeMillis() - t0
             if (cost >= 5_000L) recordModelTime(hostName, model, cost)
             //连败按 host 隔离计数; 单次失败耗时≥90s 记 2 次(慢性死亡的网关要等 3×250s 才禁用, 就绪率掉到 0)
