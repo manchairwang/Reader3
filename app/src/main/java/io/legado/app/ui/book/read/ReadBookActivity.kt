@@ -1256,7 +1256,19 @@ class ReadBookActivity : BaseReadBookActivity(),
                 PicGenManager.onImageShown(key)
                 picWindow.setBitmap(it)
                 picWindow.showInfo(PicGenManager.infoFor(key))
-            } ?: picWindow.showLoading(key)
+            } ?: {
+                picWindow.showLoading(key)
+                //延迟复查: 图片可能在翻页瞬间刚写入缓存(竞态), onImageReady 回调
+                //可能因协程取消未触发——3 秒后查一次缓存兜底
+                picWindow.postDelayed({
+                    if (binding.picWindow.hasImage()) return@postDelayed
+                    PicGenManager.cachedBitmap(key)?.let { bmp ->
+                        PicGenManager.onImageShown(key)
+                        picWindow.setBitmap(bmp)
+                        picWindow.showInfo(PicGenManager.infoFor(key))
+                    }
+                }, 3000L)
+            }
             //左上角就绪率随翻页刷新(最近20页平均)
             picWindow.showReadyRate(PicGenManager.avgReadyRate())
         }

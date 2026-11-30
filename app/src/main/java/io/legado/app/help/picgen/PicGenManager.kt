@@ -23,6 +23,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
@@ -1402,14 +1403,14 @@ object PicGenManager {
             }
         }
         memCache.get(cacheKey)?.let {
-            withContext(Dispatchers.Main) { onImageReady?.invoke(cacheKey, it, "cache") }
+            withContext(Dispatchers.Main + NonCancellable) { onImageReady?.invoke(cacheKey, it, "cache") }
             return
         }
         val file = File(cacheDir, "$cacheKey.png")
         if (file.exists()) {
             decodeFile(file)?.let { bmp ->
                 memCache.put(cacheKey, bmp)
-                withContext(Dispatchers.Main) { onImageReady?.invoke(cacheKey, bmp, "cache") }
+                withContext(Dispatchers.Main + NonCancellable) { onImageReady?.invoke(cacheKey, bmp, "cache") }
                 return
             }
         }
@@ -1432,7 +1433,7 @@ object PicGenManager {
                 val bmp = decodeBytes(bytes) ?: throw IllegalStateException("图片解码失败")
                 file.writeBytes(bytes)
                 memCache.put(cacheKey, bmp)
-                withContext(Dispatchers.Main) { onImageReady?.invoke(cacheKey, bmp, source) }
+                withContext(Dispatchers.Main + NonCancellable) { onImageReady?.invoke(cacheKey, bmp, source) }
                 lastFailAt.remove(cacheKey)
             } catch (e: Exception) {
                 //失败也记耗时让降档拿到慢信号——但渠道全冷却的秒回失败不算生图慢, 不记录:
