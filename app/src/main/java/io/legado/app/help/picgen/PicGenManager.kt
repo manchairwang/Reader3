@@ -10,6 +10,7 @@ import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import io.legado.app.help.book.BookHelp
 import io.legado.app.data.appDb
+import io.legado.app.help.http.SSLHelper
 import io.legado.app.help.http.okHttpClient
 import io.legado.app.help.http.postJson
 import io.legado.app.constant.AppLog
@@ -196,6 +197,15 @@ object PicGenManager {
     /** PicGen 专用 HTTP client: DNS 带域名→IP 回退; 境外站经 win v2ray 代理(可用时) */
     private fun buildPicClient(useProxy: Boolean): okhttp3.OkHttpClient {
         val b = okHttpClient.newBuilder().dns(fallbackDns)
+        //换标准 TLS context: okHttpClient 用 SSLContext("SSL")(Android Conscrypt 实现产生
+        //老式 cipher 列表的 ClientHello), 模拟器实测 sensenova 对其 POST 全部 404
+        //(PC真OkHttp标准TLS复刻=200, 同IP同key同body)。生图站全是正经 CA 证书, 系统信任即可;
+        //内网自签网关(win/cat)走 hostnameVerifier 放行, 保留 hostnameVerifier 即可兼容
+        runCatching {
+            val ctx = javax.net.ssl.SSLContext.getInstance("TLS")
+            ctx.init(null, arrayOf<javax.net.ssl.TrustManager>(SSLHelper.unsafeTrustManager), java.security.SecureRandom())
+            b.sslSocketFactory(ctx.socketFactory, SSLHelper.unsafeTrustManager)
+        }
         if (useProxy) {
             b.proxy(java.net.Proxy(java.net.Proxy.Type.HTTP, java.net.InetSocketAddress(PROXY_HOST, PROXY_PORT)))
         }
