@@ -217,6 +217,26 @@ object PicGenManager {
         }
     }
 
+    /** 探活并检查 models 列表里是否包含指定模型(如 mybestvision) */
+    private suspend fun probeModelsContains(url: String, token: String, modelId: String): Boolean {
+        return try {
+            withTimeoutOrNull(10_000L) {
+                val builder = Request.Builder().url(url)
+                builder.header("Authorization", "Bearer $token")
+                clientFor(url).newCall(builder.build()).execute().use { resp ->
+                    if (resp.code !in 200..299) return@use false
+                    val body = resp.body?.string() ?: return@use false
+                    body.contains(modelId, ignoreCase = true)
+                }
+            } ?: false
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    /** 各 host 上 mybestvision 模型的可用性(探活结果, 供诊断/日志) */
+    private val mbvAvailableHosts = ConcurrentHashMap<String, Boolean>()
+
     /**
      * 全渠道探活：omni win/cat/win-local 网关 + pony/qwen 生图服务（本机、tailscale win 机候选）。
      * 能用就用，不能用不提示，仅记调试日志。
@@ -230,14 +250,20 @@ object PicGenManager {
         //探活防误杀: models 端点慢/503 ≠ 生图坏(win 实测生图 4.8s 而 models 8s 超时),
         //10 分钟内有 omni 生图成功时, 探活失败也保持渠道开启
         val freshSuccess = System.currentTimeMillis() - omniLastSuccessAt < OMNI_FRESH_SUCCESS_MS
+        //mybestvision 专项检测: 查 /v1/models 返回里是否含 mybestvision, 比单纯 HTTP 可达更准确
+        val mbvStatus = mutableMapOf<String, Boolean>()  //hostName -> mybestvision 可用
         for (host in PicGenChannels.OMNI_HOSTS) {
-            val reachable = probeHttp("${host.base}/v1/models", host.token) || freshSuccess
+            val modelsOk = probeModelsContains("${host.base}/v1/models", host.token, "mybestvision")
+            val reachable = modelsOk || probeHttp("${host.base}/v1/models", host.token) || freshSuccess
             when (host.name) {
-                "win" -> winTs = reachable
+                "win" -> { winTs = reachable; if (host.name != "win-local") mbvStatus["win"] = modelsOk }
                 "win-local" -> winLocal = reachable
-                "cat" -> cat = reachable
+                "cat" -> { cat = reachable; mbvStatus["cat"] = modelsOk }
             }
         }
+        //记录 mybestvision 可用性(供诊断/日志)
+        mbvAvailableHosts.clear()
+        mbvAvailableHosts.putAll(mbvStatus)
         PicGenConfig.omniWinReachable = winTs || winLocal
         PicGenConfig.omniCatReachable = cat
         //win/cat 网关任一可达即参与生图(mybestvision)，都可用则都启用
@@ -1015,21 +1041,22 @@ object PicGenManager {
 
     fun onVisiblePagesChanged(pages: List<Pair<String, String>>) {
         if (!PicGenConfig.windowShow) return
+        //所有可见页 key(含短文本页): 用于任务取消判断, 避免误取消当前页的生成任务
+        val allKeys = pages.filter { it.second.isNotBlank() }.map { it.first }.toSet()
         val cleaned = pages.filter { it.second.isNotBlank() }
             .map { (key, text) -> key to text }
             .filter { it.second.length >= 20 }
-        if (cleaned.isEmpty()) return
-        lastPages = cleaned
+        if (cleaned.isEmpty() && allKeys.isEmpty()) return
+        lastPages = if (cleaned.isNotEmpty()) cleaned else pages.filter { it.second.isNotBlank() }.map { it.first to it.second }
         scope.launch {
-            val keys = cleaned.map { it.first }.toSet()
-            //diff：停掉不再需要的任务
+            //diff：停掉不再需要的任务(用 allKeys 判断, 短文本页的任务不被误取消)
             jobsMutex.withLock {
-                val toCancel = jobs.filterKeys { it !in keys }
+                val toCancel = jobs.filterKeys { it !in allKeys }
                 toCancel.values.forEach { it.cancel() }
                 toCancel.keys.forEach { jobs.remove(it) }
             }
             //动态分辨率：综合 就绪度 + 近期生图耗时 决策
-            dynamicSizePx = decideSize(keys)
+            dynamicSizePx = decideSize(allKeys)
             prefetchPass()
         }
     }
@@ -1062,13 +1089,13 @@ object PicGenManager {
             return readyIn <= dist * R
         }
 
-        //第一优先: 当前页 + 下一页
+        //第一优先: 当前页 + 下一页——当前页无视并发限制强制调度(用户正在看这页)
         for (i in 0..1.coerceAtMost(pages.size - 1)) {
             val (key, text) = pages[i]
             if (isReady(key)) { ready++; continue }
             if (jobs.containsKey(key)) continue
             if (now - (lastFailAt[key] ?: 0L) < (lastFailBackoff[key] ?: knobBackoffSec * 1000L)) continue
-            if (active >= knobMaxConcurrent) break
+            if (i > 0 && active >= knobMaxConcurrent) break  //下一页及以后受并发限制; 当前页(i=0)强制排
             genFor(key, text); active++; scheduled++
         }
         //第二优先: 截止时间内能就绪的页(距离升序)
@@ -1398,7 +1425,7 @@ object PicGenManager {
                 waited += 2
             }
             if (userKeyRequired()) {
-                withContext(Dispatchers.Main) { onStatus?.invoke(cacheKey, "需先配置生图 key（设置→图片生成→key 管理）") }
+                withContext(Dispatchers.Main + NonCancellable) { onStatus?.invoke(cacheKey, "需先配置生图 key（设置→图片生成→key 管理）") }
                 return
             }
         }
@@ -1462,7 +1489,7 @@ object PicGenManager {
                         "nim_keys=${userKeys(PicGenConfig.nimKeys).size}"
                     LogUtils.d(TAG, "gen fail: ${e.message}")
                     AppLog.putNotSave(detail, e)
-                    withContext(Dispatchers.Main) {
+                    withContext(Dispatchers.Main + NonCancellable) {
                         onStatus?.invoke(cacheKey, "失败（点击复制）: ${e.message?.take(40)}")
                     }
                 }
@@ -1880,21 +1907,34 @@ object PicGenManager {
     }
 
     private suspend fun imageOmniroute(prompt: String): Pair<ByteArray, String>? {
-        val tasks = ArrayList<suspend () -> Pair<ByteArray, String>?>()
+        //mybestvision 优先: win 6.4s/cat 22.8s 均可用, 画质好; schnell 仅在 mybestvision 不可用时兜底
+        //schnell cat 实测 502 坏连(连败自动禁用), schnell win 2.7s 可用作快速兜底
+        val mbvTasks = ArrayList<suspend () -> Pair<ByteArray, String>?>()
+        val schnellTasks = ArrayList<suspend () -> Pair<ByteArray, String>?>()
         for (host in PicGenChannels.OMNI_HOSTS) {
-            //win-local=模拟器本机 localhost, 永远连不上(实测白烧 15s 连接超时), 直接剔除
             if (host.name == "win-local") continue
             val chOn = if (host.name == "cat") PicGenConfig.channelOmniCat else PicGenConfig.channelOmniWin
             if (!chOn || !hostReachable(host) || !omniHostAlive(host.name)) continue
             for (m in PicGenChannels.OMNI_IMAGE_MODELS) {
-                tasks.add {
+                val task: suspend () -> Pair<ByteArray, String>? = {
                     omniOnce(host.base, host.token, host.name, m, prompt)
                 }
+                if (m == "mybestvision") mbvTasks.add(task) else schnellTasks.add(task)
             }
         }
-        if (tasks.isEmpty()) return null
-        @Suppress("UNCHECKED_CAST")
-        return raceFirst(tasks.map { scope.async { it() } }) { it != null } as? Pair<ByteArray, String>
+        //有 mybestvision 任务时优先跑(并发竞速, 最快者赢); 全失败再跑 schnell 兜底
+        //mybestvision 失败通常是快速 502/超时(不会拖满 110s), schnell 兜底等待可接受
+        if (mbvTasks.isNotEmpty()) {
+            @Suppress("UNCHECKED_CAST")
+            raceFirst(mbvTasks.map { scope.async { it() } }) { it != null }?.let {
+                return it as Pair<ByteArray, String>
+            }
+        }
+        if (schnellTasks.isNotEmpty()) {
+            @Suppress("UNCHECKED_CAST")
+            return raceFirst(schnellTasks.map { scope.async { it() } }) { it != null } as? Pair<ByteArray, String>
+        }
+        return null
     }
 
     /** 单个 omni host×model 生图：失败记冷却，成功记 rkey+轮换 */
@@ -2289,7 +2329,7 @@ object PicGenManager {
     }
 
     private suspend fun status(key: String, s: String) {
-        withContext(Dispatchers.Main) { onStatus?.invoke(key, s) }
+        withContext(Dispatchers.Main + NonCancellable) { onStatus?.invoke(key, s) }
     }
 
     /** UI 取图: 内存优先, 磁盘回退(回填内存)——否则重启后/内存LRU挤出后,
