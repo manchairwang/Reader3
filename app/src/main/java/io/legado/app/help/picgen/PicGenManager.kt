@@ -1920,8 +1920,10 @@ object PicGenManager {
     }
 
     private suspend fun imageOmniroute(prompt: String): Pair<ByteArray, String>? {
-        //mybestvision 优先: win 6.4s/cat 22.8s 均可用, 画质好; schnell 仅在 mybestvision 不可用时兜底
-        //schnell cat 实测 502 坏连(连败自动禁用), schnell win 2.7s 可用作快速兜底
+        //mybestvision 优先: 单场竞速内 mybestvision 先起跑, schnell 延迟 8s 加入
+        //(mybestvision win 实测 6.4s 出图, 8s 延迟=胜出后 schnell 根本不起跑, 省配额;
+        // 但 mybestvision 全卡死时 schnell 8s 后仍在同一场竞速内兜底——
+        // 1.2.85 的两轮串行是错的: 第一轮卡住时外层 RACE_TIMEOUT 到点, schnell 永远轮不到)
         val mbvTasks = ArrayList<suspend () -> Pair<ByteArray, String>?>()
         val schnellTasks = ArrayList<suspend () -> Pair<ByteArray, String>?>()
         for (host in PicGenChannels.OMNI_HOSTS) {
@@ -1935,19 +1937,17 @@ object PicGenManager {
                 if (m == "mybestvision") mbvTasks.add(task) else schnellTasks.add(task)
             }
         }
-        //有 mybestvision 任务时优先跑(并发竞速, 最快者赢); 全失败再跑 schnell 兜底
-        //mybestvision 失败通常是快速 502/超时(不会拖满 110s), schnell 兜底等待可接受
-        if (mbvTasks.isNotEmpty()) {
-            @Suppress("UNCHECKED_CAST")
-            raceFirst(mbvTasks.map { scope.async { it() } }) { it != null }?.let {
-                return it as Pair<ByteArray, String>
-            }
+        if (mbvTasks.isEmpty() && schnellTasks.isEmpty()) return null
+        val deferred = ArrayList<Deferred<Any?>>()
+        mbvTasks.forEach { deferred.add(scope.async { it() }) }
+        if (mbvTasks.isNotEmpty() && schnellTasks.isNotEmpty()) {
+            //schnell 延迟加入竞速
+            deferred.add(scope.async { kotlinx.coroutines.delay(8_000L); schnellTasks.firstOrNull()?.invoke() })
+        } else {
+            schnellTasks.forEach { deferred.add(scope.async { it() }) }
         }
-        if (schnellTasks.isNotEmpty()) {
-            @Suppress("UNCHECKED_CAST")
-            return raceFirst(schnellTasks.map { scope.async { it() } }) { it != null } as? Pair<ByteArray, String>
-        }
-        return null
+        @Suppress("UNCHECKED_CAST")
+        return raceFirst(deferred) { it != null } as? Pair<ByteArray, String>
     }
 
     /** 单个 omni host×model 生图：失败记冷却，成功记 rkey+轮换 */
@@ -1973,7 +1973,9 @@ object PicGenManager {
                 )
             )
             val data = gate.withPermit {
-                withTimeoutOrNull(IMG_TIMEOUT_MS) {
+                //90s < RACE_TIMEOUT 115s: omni 卡死时给同场竞速其它族留 25s 余量
+                //(1.2.85 起 omni 内部有 schnell 8s 延迟兜底, 单任务超时必须小于整场竞速)
+                withTimeoutOrNull(90_000L) {
                     postJsonRequest("$base/v1/images/generations", body, tk)
                 }
             } ?: throw IllegalStateException("超时")
