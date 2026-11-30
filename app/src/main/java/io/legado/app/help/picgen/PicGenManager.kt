@@ -2186,7 +2186,7 @@ object PicGenManager {
             if (response.code == 404) {
                 val retryBody = runCatching { response.body?.string()?.take(120) }.getOrDefault("")
                 response.close()
-                LogUtils.d(TAG, "404重试(新连接): $url err=$retryBody")
+                LogUtils.d(TAG, "404重试(新连接): $url body=${json.take(60)} auth=…${(token ?: "").takeLast(6)} err=$retryBody")
                 val fresh = client.newBuilder()
                     .connectionPool(okhttp3.ConnectionPool(0, 1, TimeUnit.NANOSECONDS))
                     .callTimeout(IMG_TIMEOUT_MS, TimeUnit.MILLISECONDS)
