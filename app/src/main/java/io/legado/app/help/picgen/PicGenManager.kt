@@ -305,7 +305,8 @@ object PicGenManager {
 
     //缓存
     private val cacheDir by lazy { File(appCtx.cacheDir, "picgen").apply { mkdirs() } }
-    private val memCache = object : LruCache<String, Bitmap>(12) {
+    //12→24: 预取视界+容量填充轻松超过 12 张, 当前页位图被挤出后窗口回退读盘(慢且闪)
+    private val memCache = object : LruCache<String, Bitmap>(24) {
         override fun sizeOf(key: String, value: Bitmap): Int = 1
     }
 
@@ -543,10 +544,9 @@ object PicGenManager {
             if (data == null) return ModelsDiscovery(null, code, if (code == null) "超时" else null)
             val obj = parseJson(data) ?: return ModelsDiscovery(null, code, "解析失败")
             val arr = obj.getAsJsonArray("data") ?: return ModelsDiscovery(null, code, "无data")
-            ModelsDiscovery(
-                arr.mapNotNull { it.asJsonObject?.get("id")?.takeIf { id -> !id.isJsonNull }?.asString },
-                code, null
-            )
+            val ids = arr.mapNotNull { it.asJsonObject?.get("id")?.takeIf { id -> !id.isJsonNull }?.asString }
+            LogUtils.d(TAG, "discoverModels $base → ${ids.size}个: ${ids.take(20)}")
+            return ModelsDiscovery(ids, code, null)
         } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException) throw e
             ModelsDiscovery(null, null, e.message ?: e.javaClass.simpleName)
@@ -1039,6 +1039,10 @@ object PicGenManager {
         return (stride + knobHorizonPad).coerceIn(6, 20)
     }
 
+    //上一轮可见页 key: 翻页时上一轮的在途任务保留至完成(翻回时直接命中缓存, 不重头生成)
+    @Volatile
+    private var prevVisibleKeys: Set<String> = emptySet()
+
     fun onVisiblePagesChanged(pages: List<Pair<String, String>>) {
         if (!PicGenConfig.windowShow) return
         //所有可见页 key(含短文本页): 用于任务取消判断, 避免误取消当前页的生成任务
@@ -1049,12 +1053,15 @@ object PicGenManager {
         if (cleaned.isEmpty() && allKeys.isEmpty()) return
         lastPages = if (cleaned.isNotEmpty()) cleaned else pages.filter { it.second.isNotBlank() }.map { it.first to it.second }
         scope.launch {
-            //diff：停掉不再需要的任务(用 allKeys 判断, 短文本页的任务不被误取消)
+            //diff：停掉不再需要的任务。上一轮可见页的在途任务保留至完成——
+            //翻页后上一页的图可能马上被翻回看, 取消等于浪费已投入的生图算力(翻回时转圈重生成)
+            val keep = allKeys + prevVisibleKeys
             jobsMutex.withLock {
-                val toCancel = jobs.filterKeys { it !in allKeys }
+                val toCancel = jobs.filterKeys { it !in keep }
                 toCancel.values.forEach { it.cancel() }
                 toCancel.keys.forEach { jobs.remove(it) }
             }
+            prevVisibleKeys = allKeys
             //动态分辨率：综合 就绪度 + 近期生图耗时 决策
             dynamicSizePx = decideSize(allKeys)
             prefetchPass()
@@ -1094,7 +1101,9 @@ object PicGenManager {
             val (key, text) = pages[i]
             if (isReady(key)) { ready++; continue }
             if (jobs.containsKey(key)) continue
-            if (now - (lastFailAt[key] ?: 0L) < (lastFailBackoff[key] ?: knobBackoffSec * 1000L)) continue
+            //当前页退避封顶 20s: 用户正盯着这页, 瞬时失败要尽快重试(全局退避最长 5min 太久)
+            val backoff = if (i == 0) 20_000L else (lastFailBackoff[key] ?: knobBackoffSec * 1000L)
+            if (now - (lastFailAt[key] ?: 0L) < backoff) continue
             if (i > 0 && active >= knobMaxConcurrent) break  //下一页及以后受并发限制; 当前页(i=0)强制排
             genFor(key, text); active++; scheduled++
         }
@@ -1413,8 +1422,7 @@ object PicGenManager {
 
     /** 单页生图：缓存命中直接回调，否则起任务 */
     private suspend fun genFor(cacheKey: String, pageText: String) {
-        if (jobs.containsKey(cacheKey)) return
-        if (jobs.size >= MAX_CONCURRENT) return
+        if (jobs.size >= knobMaxConcurrent) return  //与 prefetchPass 同一旋钮, evolver 降并发时这里同步收紧
         //首次生图前的 key 拦截：tailscale 不可达且无用户 key 时，弹出配置窗口直到填好
         if (userKeyRequired()) {
             withContext(Dispatchers.Main) { onRequestUserKey?.invoke() }
@@ -1441,6 +1449,10 @@ object PicGenManager {
                 return
             }
         }
+        //预占槽位防重复生成: prefetchPass 可能并发跑(翻页触发+10s周期),
+        //若 launch 后才注册, 两个调度方都通过 containsKey 检查 → 同页生成两次/竞态写盘
+        val placeholder = scope.launch { }
+        jobs[cacheKey] = placeholder
         val job = scope.launch {
             var timing = false
             var t0 = 0L
@@ -1502,6 +1514,7 @@ object PicGenManager {
             }
         }
         jobs[cacheKey] = job
+        placeholder.cancel()
     }
 
     /**
@@ -2140,6 +2153,12 @@ object PicGenManager {
                     //非200带响应体抛出: "model is not found"(假404劫持/幽灵模型)与其它错误可区分
                     if (!response.isSuccessful) {
                         val errBody = try { response.body?.string()?.take(120) } catch (e: Exception) { "" }
+                        //诊断: 404+model not found 但 PC 同请求 200 → 记响应头找劫持特征
+                        if (response.code == 404) {
+                            val hdrs = response.headers.names().joinToString(", ")
+                            val srv = response.header("server") ?: "-"
+                            LogUtils.d(TAG, "404诊断: $url server=$srv headers=[$hdrs] err=$errBody")
+                        }
                         throw IllegalStateException("HTTP ${response.code} $errBody")
                     }
                     return response.body?.string() ?: throw IllegalStateException("空响应")

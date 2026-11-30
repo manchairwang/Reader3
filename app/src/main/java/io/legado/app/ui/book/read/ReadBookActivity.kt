@@ -1256,11 +1256,13 @@ class ReadBookActivity : BaseReadBookActivity(),
                 PicGenManager.onImageShown(key)
                 picWindow.setBitmap(it)
                 picWindow.showInfo(PicGenManager.infoFor(key))
-            } ?: {
+            } ?: run {
                 picWindow.showLoading(key)
                 //延迟复查: 图片可能在翻页瞬间刚写入缓存(竞态), onImageReady 回调
                 //可能因协程取消未触发——3 秒后查一次缓存兜底
                 picWindow.postDelayed({
+                    //守卫: 翻页后此闭包捕获的 key 已过期, 不能把旧页图设到新页上
+                    if (key != currentPicKey) return@postDelayed
                     if (binding.picWindow.hasImage()) return@postDelayed
                     PicGenManager.cachedBitmap(key)?.let { bmp ->
                         PicGenManager.onImageShown(key)
