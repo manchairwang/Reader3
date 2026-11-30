@@ -186,8 +186,11 @@ object PicGenManager {
     }
 
     //需要走代理的境外站(直连被污染); 国内站(.cn)直连
+    //实测(模拟器Uu): token.sensenova.cn 直连被 MITM 返回真实格式的假404(PC curl同key同请求200,
+    //走v2ray也200)——模拟器网络层对直连TLS做中间人, unsafeHostnameVerifier 放行了假证书。
+    //c n站也强制走代理(v2ray出口PC已验证可达), 绕开模拟器的劫持层
     private val proxiedHosts = setOf(
-        "token.sensenova.ai", "integrate.api.nvidia.com", "apihub.agnes-ai.com"
+        "token.sensenova.ai", "token.sensenova.cn", "integrate.api.nvidia.com", "apihub.agnes-ai.com"
     )
 
     /** PicGen 专用 HTTP client: DNS 带域名→IP 回退; 境外站经 win v2ray 代理(可用时) */
@@ -2181,6 +2184,7 @@ object PicGenManager {
                             val hdrs = response.headers.names().joinToString(", ")
                             val srv = response.header("server") ?: "-"
                             LogUtils.d(TAG, "404诊断: $url server=$srv headers=[$hdrs] err=$errBody")
+                            LogUtils.d(TAG, "404请求体: ${json.take(80)} auth=…${(token ?: "").takeLast(6)}")
                         }
                         throw IllegalStateException("HTTP ${response.code} $errBody")
                     }
