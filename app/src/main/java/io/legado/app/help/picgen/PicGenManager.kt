@@ -684,6 +684,15 @@ object PicGenManager {
                     okModel = m
                     break
                 }
+                //实测破案: sensenova /v1/models 列出幽灵模型(404 not found)与
+                //key 套餐无权限模型(quota exhausted code 8)——挨个试完全失败像渠道挂了,
+                //实际只有少数模型可用。提前终止: 明确提示而非刷满失败列表
+                if (lastRes?.contains("entitlement exhausted") == true ||
+                    lastRes?.contains("quota_exceeded") == true
+                ) {
+                    return "$siteKey: ✗ key套餐无此模型权限($m): $lastRes · /v1/models 列表含未开放模型, " +
+                        "可用模型需在商汤控制台确认套餐范围"
+                }
             }
             if (okModel != null) {
                 //文生图模型实测: 发现的 image 候选逐个真实出图验证(自行检测模型能力, 不靠名字猜)
