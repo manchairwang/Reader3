@@ -247,6 +247,8 @@ class ReadBookActivity : BaseReadBookActivity(),
     private val handler by lazy { buildMainHandler() }
     private val screenOffRunnable by lazy { Runnable { keepScreenOn(false) } }
     private val executor = ReadBook.executor
+    //排版协程在 IO 线程调 onLayoutPageCompleted → throttle leading 边同步执行本 lambda,
+    //UI 操作必须切主线程(否则 CalledFromWrongThreadException: 启动进书闪 exception 窗)
     private val upSeekBarThrottle = throttle(200) {
         runOnUiThread {
             upSeekBarProgress()
