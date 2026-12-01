@@ -365,6 +365,8 @@ class ReadBookActivity : BaseReadBookActivity(),
             if (AppConfig.syncBookProgressPlus && NetworkUtils.isAvailable() && !justInitData) {
                 ReadBook.syncProgress({ progress -> sureNewProgress(progress) })
             }
+            //生图调度网络切换自适应: 作废代理/探活缓存, 清网络型失败退避, 立即补探活+重排
+            PicGenManager.onNetworkChanged()
         }
     }
 

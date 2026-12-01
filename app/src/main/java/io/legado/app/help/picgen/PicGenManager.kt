@@ -52,13 +52,16 @@ object PicGenManager {
     private val gson = Gson()
     private const val IMG_TIMEOUT_MS = 110_000L  //单次生图请求上限(mybestvision 实测 105s)
     private const val CHAT_TIMEOUT_MS = 60_000L
-    private const val RACE_TIMEOUT_MS = 115_000L //整场竞速上限(超时即判失败,不再无限转圈)
     private const val COOLDOWN_SEC = 45L          //连续失败冷却
     private const val MAX_FAIL = 2                //连续失败次数阈值
-    private const val PEEK_PAGES = 2              //预读页数：当前页 + 后 2 页
     private const val MAX_CONCURRENT = 5         //并发任务上限(基线, 进化旋钮可调 1..5)
     private const val AGNES_WAVE = 2             //agnes 一波并发请求数(与服务器并发闸一致)
     private const val PROMPT_MAX = 3000         //生图提示词上限（含当前页全文，远超旧 900）
+
+    //竞速整场上限: 固定 115s 在快网络(G≈6s)下让坏任务烧满全场拖慢补图。
+    //自适应: G 有样本时取 min(115s, G×6+20s)——6 张图的排队余量; 慢网络仍给长尾(实测 105s)
+    private val RACE_TIMEOUT_MS: Long
+        get() = successGenTimeMs().takeIf { it > 0 }?.let { (it * 6 + 20_000L).coerceAtMost(115_000L) } ?: 115_000L
 
     //动态分辨率档位：综合就绪度+耗时决策（decideSize）
     //注意: cat 网关 schnell 仅支持 >=768 的尺寸(512/576/640 均 422), 下限即 768
@@ -95,7 +98,15 @@ object PicGenManager {
                 }
                 val healthy = internalReachable &&
                     (PicGenConfig.channelQwen || PicGenConfig.channelPony || PicGenConfig.channelOmniCat)
-                kotlinx.coroutines.delay(if (healthy) 120_000L else 30_000L)
+                //分段 sleep: 网络切换(lastNetworkChangedAt 更新)时立即醒来补探活,
+                //不等 2min 慢扫——切网后 2min 内就绪率掉零是实测痛点
+                val target = if (healthy) 120_000L else 30_000L
+                var waited = 0L
+                while (waited < target) {
+                    kotlinx.coroutines.delay(2_000L)
+                    waited += 2_000L
+                    if (networkFresh()) break
+                }
             }
         }
     }
@@ -179,11 +190,57 @@ object PicGenManager {
     private var proxyUsable: Boolean? = null   //null=未探测
 
     private suspend fun proxyAvailable(): Boolean {
-        proxyUsable?.let { return it }
+        //网络切换后 60s 内每次重探: 缓存的"可用"可能是上个网络的结论(切蜂窝后局域网代理不可达)
+        if (!networkFresh()) proxyUsable?.let { return it }
         val ok = probeHttp("http://$PROXY_HOST:$PROXY_PORT", null)
         proxyUsable = ok
-        LogUtils.d(TAG, "win代理探测($PROXY_HOST:$PROXY_PORT): ${if (ok) "可用" else "不可用(直连)"}")
+        LogUtils.d(TAG, "win代理探测($PROXY_HOST:$PROXY_PORT): ${if (ok) "可用" else "不可用(直连)"}${if (networkFresh()) "(切网重探)" else ""}")
         return ok
+    }
+
+    // ---- 网络切换自适应: 网络变化(蜂窝↔WiFi↔tailscale)时所有探活缓存/路由决策/退避全部过期 ----
+    //实测场景: WiFi 下探测代理可用→切蜂窝后仍走 192.168.1.27:10808, 连接挂起烧满 110s 超时;
+    //切换后探活循环要等 30~120s 才自愈, 期间就绪率掉零。onNetworkChanged() 由阅读页网络监听回调
+    @Volatile
+    private var lastNetworkChangedAt = 0L
+    //切换后 60s 内视为"网络新鲜期": 探活缓存作废, 代理等关键路由决策每次重探
+    private fun networkFresh(): Boolean =
+        lastNetworkChangedAt > 0L && System.currentTimeMillis() - lastNetworkChangedAt < 60_000L
+
+    fun onNetworkChanged() {
+        val prev = lastNetworkChangedAt
+        lastNetworkChangedAt = System.currentTimeMillis()
+        //1s 内的重复回调(蜂窝切换常连发 onAvailable)去抖
+        if (prev > 0L && lastNetworkChangedAt - prev < 1_000L) return
+        LogUtils.d(TAG, "网络切换: 作废代理/探活缓存, 清网络型失败退避")
+        //代理可用性缓存作废: 切网后首次请求重探, 不再挂死在不可达的局域网代理上
+        proxyUsable = null
+        //探活结论作废: 下一轮探活循环立即跑(主循环 sleep 时长短窗内会自然触发,
+        //这里直接把 omniReachable 置 false 会在网络恢复前错误解禁 agnes 内置 key——
+        //更安全的做法是让"探活缓存新鲜度"过期, 阅读页回调后 scope 内补一轮探活
+        scope.launch {
+            kotlinx.coroutines.delay(2_000L)  //等网络栈稳定(tailscale 重连要几秒)
+            if (PicGenConfig.windowShow) {
+                LogUtils.d(TAG, "网络切换: 立即补一轮全渠道探活+调度")
+                try {
+                    probeOmniHosts()
+                    refreshSvcModels()
+                    prefetchPass()
+                } catch (e: Exception) {
+                    LogUtils.d(TAG, "网络切换补探活失败: ${e.message}")
+                }
+            }
+        }
+        //网络型失败(连接错误)的退避立即清: 切到好网络后这些页马上重排, 不傻等 60s~5min
+        //保守清法: 只清退避中且失败时间早于本次切换的页(那些失败可能就是网络断造成的)
+        if (prev > 0L) {
+            lastFailAt.keys.forEach { k ->
+                if ((lastFailAt[k] ?: 0L) < prev) lastFailBackoff.remove(k)
+            }
+            //渠道冷却(45s)也清: 连接错误计入的失败冷却对好网络无意义
+            cooldownUntil.clear()
+            failCount.clear()
+        }
     }
 
     //需要走代理的境外站(直连被污染); 国内站(.cn)直连
@@ -1823,6 +1880,16 @@ object PicGenManager {
     @Volatile
     private var snRR = 0
 
+    /** 网络型失败(连接错误): 切网/代理不可达造成, 不代表渠道坏——不计入冷却与连败,
+     *  否则切网一次就把好渠道冷却 45s/下线, 恢复后仍傻等。业务型失败(4xx/5xx/黑图)照常计 */
+    private fun isNetworkError(e: Exception): Boolean {
+        val msg = (e.message ?: "").lowercase()
+        return e is java.net.ConnectException || e is java.net.SocketTimeoutException ||
+            e is java.net.UnknownHostException || e is javax.net.ssl.SSLException ||
+            msg.contains("unable to resolve") || msg.contains("econnrefused") ||
+            msg.contains("etimedout") || msg.contains("econnreset") || msg.contains("超时")
+    }
+
     /** 通用 OpenAI 兼容生图：/v1/images/generations，b64_json 或 url 或 NIM artifacts */
     private suspend fun imageOpenai(base: String, token: String, model: String, prompt: String): Pair<ByteArray, String>? {
         val rkey = "img:$base:${token.takeLast(8)}:$model"
@@ -1859,8 +1926,11 @@ object PicGenManager {
             item.first to model
         } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException) throw e
-            recordFailure(rkey)
-            comboSlow(c)
+            //网络型失败(切网/代理挂)不计冷却不记连败: 渠道本身没坏, 计了会在恢复后傻等
+            if (!isNetworkError(e)) {
+                recordFailure(rkey)
+                comboSlow(c)
+            }
             val cost = System.currentTimeMillis() - t0
             //真实慢失败(超时/挂起)计入模型耗时样本, 让调度器下次跳过该模型
             if (cost >= 5_000L) recordModelTime(base, model, cost)
@@ -2026,11 +2096,16 @@ object PicGenManager {
             item.first to "${model}@${hostName}"
         } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException) throw e
-            recordFailure(rkey)
+            //网络型失败(切网/tailscale 重连)不计冷却不记连败: 网关没坏, 恢复后立即可用
+            if (!isNetworkError(e)) recordFailure(rkey)
             //"model is not found" = 该网关没挂载此模型, 立即标记供调度剔除(不等下一轮探活)
             if (model == "mybestvision" && e.message?.contains("not found") == true) {
                 mbvAvailableHosts[hostName] = false
                 LogUtils.d(TAG, "omni $hostName 未挂载 mybestvision, 后续调度剔除")
+            }
+            if (isNetworkError(e)) {
+                LogUtils.d(TAG, "omni 网络型失败(不计连败): $hostName $model ${e.message}")
+                return null
             }
             val cost = System.currentTimeMillis() - t0
             if (cost >= 5_000L) recordModelTime(hostName, model, cost)
