@@ -60,9 +60,12 @@ val okHttpClient: OkHttpClient by lazy {
         .readTimeout(60, TimeUnit.SECONDS)
         .callTimeout(60, TimeUnit.SECONDS)
         //.cookieJar(cookieJar = cookieJar)
-        .sslSocketFactory(SSLHelper.unsafeSSLSocketFactory, SSLHelper.unsafeTrustManager)
+        //安全修复(1.2.99): 移除 trust-all TLS(unsafeTrustManager/unsafeHostnameVerifier)。
+        //全局信任任意证书使 HTTPS 可被中间人解密篡改(实测曾被运营商 MITM 返回假404误导排查4个版本)。
+        //恢复系统 CA 校验: 公网站点(agnes/sensenova/nvidia等)证书本来就有效;
+        //内网网关(win/cat)走 http 明文或 tailscale 真证书, 不依赖 trust-all。
+        //书源 JS 的 Jsoup trust-all(JsExtensions)与 Cronet disableCertificateVerify 是上游遗留, 未动
         .retryOnConnectionFailure(true)
-        .hostnameVerifier(SSLHelper.unsafeHostnameVerifier)
         .connectionSpecs(specs)
         .followRedirects(true)
         .followSslRedirects(true)

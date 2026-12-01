@@ -10,7 +10,6 @@ import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import io.legado.app.help.book.BookHelp
 import io.legado.app.data.appDb
-import io.legado.app.help.http.SSLHelper
 import io.legado.app.help.http.okHttpClient
 import io.legado.app.help.http.postJson
 import io.legado.app.constant.AppLog
@@ -254,19 +253,28 @@ object PicGenManager {
     /** PicGen 专用 HTTP client: DNS 带域名→IP 回退; 境外站经 win v2ray 代理(可用时) */
     private fun buildPicClient(useProxy: Boolean): okhttp3.OkHttpClient {
         val b = okHttpClient.newBuilder().dns(fallbackDns)
-        //换标准 TLS context: okHttpClient 用 SSLContext("SSL")(Android Conscrypt 实现产生
-        //老式 cipher 列表的 ClientHello), 模拟器实测 sensenova 对其 POST 全部 404
-        //(PC真OkHttp标准TLS复刻=200, 同IP同key同body)。生图站全是正经 CA 证书, 系统信任即可;
-        //内网自签网关(win/cat)走 hostnameVerifier 放行, 保留 hostnameVerifier 即可兼容
+        //安全修复(1.2.99): 移除 trust-all(unsafeTrustManager)。生图公网站点
+        //(agnes/sensenova/nvidia)全是正经 CA 证书, 系统 CA 校验即可; HttpHelper 同步移除后
+        //这里的 newBuilder 本就继承系统校验, 之前显式重建 unsafe 工厂反而重新引入 MITM 面
+        //(假证书会校验失败直接拒连——sensenova 假404事件本该如此, 而非静默放行)
         runCatching {
+            //保留标准 TLS context: HttpHelper 的 SSLContext("SSL") 是 Conscrypt 老式
+            //cipher 列表, sensenova 网关对其 POST 风控404(1.2.96 实锤), 必须 TLS
             val ctx = javax.net.ssl.SSLContext.getInstance("TLS")
-            ctx.init(null, arrayOf<javax.net.ssl.TrustManager>(SSLHelper.unsafeTrustManager), java.security.SecureRandom())
-            b.sslSocketFactory(ctx.socketFactory, SSLHelper.unsafeTrustManager)
+            ctx.init(null, null, java.security.SecureRandom())  //null=系统默认信任库
+            b.sslSocketFactory(ctx.socketFactory, systemTrustManager())
         }
         if (useProxy) {
             b.proxy(java.net.Proxy(java.net.Proxy.Type.HTTP, java.net.InetSocketAddress(PROXY_HOST, PROXY_PORT)))
         }
         return b.build()
+    }
+
+    /** 系统 CA 信任管理器: 修复3 配套。自签网关走 http 明文/tailscale 真证书, 不经此 client 的 https 路径 */
+    private fun systemTrustManager(): javax.net.ssl.X509TrustManager {
+        val tmf = javax.net.ssl.TrustManagerFactory.getInstance(javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm())
+        tmf.init(null as java.security.KeyStore?)
+        return tmf.trustManagers.filterIsInstance<javax.net.ssl.X509TrustManager>().first()
     }
 
     private val directClient by lazy { buildPicClient(false) }
@@ -703,7 +711,8 @@ object PicGenManager {
         for (tk in candidateTokens) {
             val r = testServiceOnce(siteKey, tk)
             //检测结果进 logcat+进化日志: 弹窗文案外部工具看不到, 排查模拟器网络问题时必须
-            LogUtils.d(TAG, "服务检测[$siteKey key ${tk.takeLast(6)}]: $r")
+            //安全修复(1.2.99): key 尾号不再进 LogUtils(可落盘), evoLog 无尾号本来安全
+            LogUtils.d(TAG, "服务检测[$siteKey]: $r")
             evoLog("服务检测[$siteKey]: $r")
             if (r.contains("✓")) return r
             lastFail = r
@@ -2280,7 +2289,9 @@ object PicGenManager {
             if (response.code == 404) {
                 val retryBody = runCatching { response.body?.string()?.take(120) }.getOrDefault("")
                 response.close()
-                LogUtils.d(TAG, "404重试(新连接): $url body=${json.take(60)} auth=…${(token ?: "").takeLast(6)} err=$retryBody")
+                //安全修复(1.2.99): 日志去掉 body 片段与 key 尾号(OpenAPI/上游错误体够用,
+                //请求体含提示词片段, LogUtils 落盘后外部可读)
+                LogUtils.d(TAG, "404重试(新连接): $url err=$retryBody")
                 val fresh = client.newBuilder()
                     .connectionPool(okhttp3.ConnectionPool(0, 1, TimeUnit.NANOSECONDS))
                     .callTimeout(IMG_TIMEOUT_MS, TimeUnit.MILLISECONDS)

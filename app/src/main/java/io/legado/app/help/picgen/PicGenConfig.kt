@@ -29,8 +29,10 @@ by appCtx.getSharedPreferences("picgen", Context.MODE_PRIVATE) {
         set(value) = putBoolean(PreferKey.picWindowShowInfo, value)
 
     //生图提示词包含当前阅读窗口全文
+    //安全修复(1.2.99)默认 false: 全文会发给第三方生图 API(可还原用户在读内容), 摘要模式够用;
+    //老用户已显式保存过该偏好则不变
     var promptIncludeFullText: Boolean
-        get() = if (contains(PreferKey.picGenIncludeFullText)) getBoolean(PreferKey.picGenIncludeFullText) else true
+        get() = if (contains(PreferKey.picGenIncludeFullText)) getBoolean(PreferKey.picGenIncludeFullText) else false
         set(value) = putBoolean(PreferKey.picGenIncludeFullText, value)
 
     //全文预读生成：翻页时把当前章剩余所有页送入生图（缓存复用，跳页自动放弃旧任务）
