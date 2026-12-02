@@ -23,6 +23,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
@@ -50,13 +51,16 @@ object PicGenManager {
     private val gson = Gson()
     private const val IMG_TIMEOUT_MS = 110_000L  //单次生图请求上限(mybestvision 实测 105s)
     private const val CHAT_TIMEOUT_MS = 60_000L
-    private const val RACE_TIMEOUT_MS = 115_000L //整场竞速上限(超时即判失败,不再无限转圈)
     private const val COOLDOWN_SEC = 45L          //连续失败冷却
     private const val MAX_FAIL = 2                //连续失败次数阈值
-    private const val PEEK_PAGES = 2              //预读页数：当前页 + 后 2 页
-    private const val MAX_CONCURRENT = 5         //并发任务上限
+    private const val MAX_CONCURRENT = 5         //并发任务上限(基线, 进化旋钮可调 1..5)
     private const val AGNES_WAVE = 2             //agnes 一波并发请求数(与服务器并发闸一致)
     private const val PROMPT_MAX = 3000         //生图提示词上限（含当前页全文，远超旧 900）
+
+    //竞速整场上限: 固定 115s 在快网络(G≈6s)下让坏任务烧满全场拖慢补图。
+    //自适应: G 有样本时取 min(115s, G×6+20s)——6 张图的排队余量; 慢网络仍给长尾(实测 105s)
+    private val RACE_TIMEOUT_MS: Long
+        get() = successGenTimeMs().takeIf { it > 0 }?.let { (it * 6 + 20_000L).coerceAtMost(115_000L) } ?: 115_000L
 
     //动态分辨率档位：综合就绪度+耗时决策（decideSize）
     //注意: cat 网关 schnell 仅支持 >=768 的尺寸(512/576/640 均 422), 下限即 768
@@ -82,6 +86,7 @@ object PicGenManager {
             startComboRecoveryLoop()
             startPrefetchLoop()
             startBenchmarkLoop()
+            startEvolutionLoop()
             //全渠道探活循环(自动重试 win/cat/tailscale/本地模型):
             //内网断链或本地渠道缺失时 30s 快速重试; 全部健康后 2min 慢扫
             //模型发现(svcModels)带 5min 节流, 不随探活频率打满 agnes 限流额度
@@ -92,7 +97,15 @@ object PicGenManager {
                 }
                 val healthy = internalReachable &&
                     (PicGenConfig.channelQwen || PicGenConfig.channelPony || PicGenConfig.channelOmniCat)
-                kotlinx.coroutines.delay(if (healthy) 120_000L else 30_000L)
+                //分段 sleep: 网络切换(lastNetworkChangedAt 更新)时立即醒来补探活,
+                //不等 2min 慢扫——切网后 2min 内就绪率掉零是实测痛点
+                val target = if (healthy) 120_000L else 30_000L
+                var waited = 0L
+                while (waited < target) {
+                    kotlinx.coroutines.delay(2_000L)
+                    waited += 2_000L
+                    if (networkFresh()) break
+                }
             }
         }
     }
@@ -127,18 +140,191 @@ object PicGenManager {
         }
     }
 
+    // ---- DNS 回退: 已知污染域名内置真IP优先, 其余先用系统解析, 失败再补内置 IP ----
+    //手机实测: token.sensenova.* 被运营商 DNS 污染到假 IP, 且 unsafeHostnameVerifier 放行
+    //假服务器自签证书 → 真实格式的假 404 "model is not found"(PC 同 key 同请求 200)。
+    //内置 IP 放前面直接连真服务器; 若内置 IP 过期, OkHttp 会自动再试系统解析结果
+    private val fallbackDns = object : okhttp3.Dns {
+        private val ipPriority = mapOf(
+            "token.sensenova.ai" to "202.122.157.107",
+            "token.sensenova.cn" to "180.184.249.196"
+        )
+        private val ipFallback = mapOf(
+            "api.agnes-ai.cn" to "60.9.4.76",
+            "integrate.api.nvidia.com" to "18.245.199.98"
+        )
+        override fun lookup(hostname: String): List<java.net.InetAddress> {
+            //已知污染域名: 内置真 IP 优先, 系统解析(可能被污染)排后仍保留作冗余
+            val priority = ipPriority[hostname]?.let { ip ->
+                try {
+                    listOf(java.net.InetAddress.getByName(ip))
+                } catch (e: Exception) {
+                    emptyList()
+                }
+            } ?: emptyList()
+            val system = try {
+                okhttp3.Dns.SYSTEM.lookup(hostname)
+            } catch (e: java.net.UnknownHostException) {
+                emptyList()
+            }
+            val fallback = ipFallback[hostname]?.let { ip ->
+                try {
+                    listOf(java.net.InetAddress.getByName(ip))
+                } catch (e2: Exception) {
+                    emptyList()
+                }
+            } ?: emptyList()
+            val merged = priority + system + fallback
+            if (merged.isEmpty()) throw java.net.UnknownHostException(hostname)
+            return merged
+        }
+    }
+
+    // ---- 境外站代理: 模拟器直连境外站(.ai/.com)被污染返回假响应(实测 sensenova.ai chat 假404),
+    // win 上 v2rayN 走系统代理所以正常; 模拟器/app 不读系统代理必须显式指定 ----
+    //代理可达性自适应: 探活失败(未开局域网共享/非模拟器环境)自动退回直连
+    private val PROXY_HOST = "192.168.1.27"
+    private val PROXY_PORT = 10808
+    @Volatile
+    private var proxyUsable: Boolean? = null   //null=未探测
+
+    private suspend fun proxyAvailable(): Boolean {
+        //网络切换后 60s 内每次重探: 缓存的"可用"可能是上个网络的结论(切蜂窝后局域网代理不可达)
+        if (!networkFresh()) proxyUsable?.let { return it }
+        val ok = probeHttp("http://$PROXY_HOST:$PROXY_PORT", null)
+        proxyUsable = ok
+        LogUtils.d(TAG, "win代理探测($PROXY_HOST:$PROXY_PORT): ${if (ok) "可用" else "不可用(直连)"}${if (networkFresh()) "(切网重探)" else ""}")
+        return ok
+    }
+
+    // ---- 网络切换自适应: 网络变化(蜂窝↔WiFi↔tailscale)时所有探活缓存/路由决策/退避全部过期 ----
+    //实测场景: WiFi 下探测代理可用→切蜂窝后仍走 192.168.1.27:10808, 连接挂起烧满 110s 超时;
+    //切换后探活循环要等 30~120s 才自愈, 期间就绪率掉零。onNetworkChanged() 由阅读页网络监听回调
+    @Volatile
+    private var lastNetworkChangedAt = 0L
+    //切换后 60s 内视为"网络新鲜期": 探活缓存作废, 代理等关键路由决策每次重探
+    private fun networkFresh(): Boolean =
+        lastNetworkChangedAt > 0L && System.currentTimeMillis() - lastNetworkChangedAt < 60_000L
+
+    fun onNetworkChanged() {
+        val prev = lastNetworkChangedAt
+        lastNetworkChangedAt = System.currentTimeMillis()
+        //1s 内的重复回调(蜂窝切换常连发 onAvailable)去抖
+        if (prev > 0L && lastNetworkChangedAt - prev < 1_000L) return
+        LogUtils.d(TAG, "网络切换: 作废代理/探活缓存, 清网络型失败退避")
+        //代理可用性缓存作废: 切网后首次请求重探, 不再挂死在不可达的局域网代理上
+        proxyUsable = null
+        //探活结论作废: 下一轮探活循环立即跑(主循环 sleep 时长短窗内会自然触发,
+        //这里直接把 omniReachable 置 false 会在网络恢复前错误解禁 agnes 内置 key——
+        //更安全的做法是让"探活缓存新鲜度"过期, 阅读页回调后 scope 内补一轮探活
+        scope.launch {
+            kotlinx.coroutines.delay(2_000L)  //等网络栈稳定(tailscale 重连要几秒)
+            if (PicGenConfig.windowShow) {
+                LogUtils.d(TAG, "网络切换: 立即补一轮全渠道探活+调度")
+                try {
+                    probeOmniHosts()
+                    refreshSvcModels()
+                    prefetchPass()
+                } catch (e: Exception) {
+                    LogUtils.d(TAG, "网络切换补探活失败: ${e.message}")
+                }
+            }
+        }
+        //网络型失败(连接错误)的退避立即清: 切到好网络后这些页马上重排, 不傻等 60s~5min
+        //保守清法: 只清退避中且失败时间早于本次切换的页(那些失败可能就是网络断造成的)
+        if (prev > 0L) {
+            lastFailAt.keys.forEach { k ->
+                if ((lastFailAt[k] ?: 0L) < prev) lastFailBackoff.remove(k)
+            }
+            //渠道冷却(45s)也清: 连接错误计入的失败冷却对好网络无意义
+            cooldownUntil.clear()
+            failCount.clear()
+        }
+    }
+
+    //需要走代理的境外站(直连被污染); 国内站(.cn)直连
+    //实测(模拟器Uu): token.sensenova.cn 直连被 MITM 返回真实格式的假404(PC curl同key同请求200,
+    //走v2ray也200)——模拟器网络层对直连TLS做中间人, unsafeHostnameVerifier 放行了假证书。
+    //c n站也强制走代理(v2ray出口PC已验证可达), 绕开模拟器的劫持层
+    private val proxiedHosts = setOf(
+        "token.sensenova.ai", "token.sensenova.cn", "integrate.api.nvidia.com", "apihub.agnes-ai.com"
+    )
+
+    /** PicGen 专用 HTTP client: DNS 带域名→IP 回退; 境外站经 win v2ray 代理(可用时) */
+    private fun buildPicClient(useProxy: Boolean): okhttp3.OkHttpClient {
+        val b = okHttpClient.newBuilder().dns(fallbackDns)
+        //安全修复(1.2.99): 移除 trust-all(unsafeTrustManager)。生图公网站点
+        //(agnes/sensenova/nvidia)全是正经 CA 证书, 系统 CA 校验即可; HttpHelper 同步移除后
+        //这里的 newBuilder 本就继承系统校验, 之前显式重建 unsafe 工厂反而重新引入 MITM 面
+        //(假证书会校验失败直接拒连——sensenova 假404事件本该如此, 而非静默放行)
+        runCatching {
+            //保留标准 TLS context: HttpHelper 的 SSLContext("SSL") 是 Conscrypt 老式
+            //cipher 列表, sensenova 网关对其 POST 风控404(1.2.96 实锤), 必须 TLS
+            val ctx = javax.net.ssl.SSLContext.getInstance("TLS")
+            ctx.init(null, null, java.security.SecureRandom())  //null=系统默认信任库
+            b.sslSocketFactory(ctx.socketFactory, systemTrustManager())
+        }
+        if (useProxy) {
+            b.proxy(java.net.Proxy(java.net.Proxy.Type.HTTP, java.net.InetSocketAddress(PROXY_HOST, PROXY_PORT)))
+        }
+        return b.build()
+    }
+
+    /** 系统 CA 信任管理器: 修复3 配套。自签网关走 http 明文/tailscale 真证书, 不经此 client 的 https 路径 */
+    private fun systemTrustManager(): javax.net.ssl.X509TrustManager {
+        val tmf = javax.net.ssl.TrustManagerFactory.getInstance(javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm())
+        tmf.init(null as java.security.KeyStore?)
+        return tmf.trustManagers.filterIsInstance<javax.net.ssl.X509TrustManager>().first()
+    }
+
+    private val directClient by lazy { buildPicClient(false) }
+    private val proxyClient by lazy { buildPicClient(true) }
+
+    /** 按目标 host 选 client: 境外站且代理可达 → 代理 client; 其余直连 */
+    private suspend fun clientFor(url: String): okhttp3.OkHttpClient {
+        val host = try {
+            java.net.URI(url).host ?: ""
+        } catch (e: Exception) {
+            ""
+        }
+        val viaProxy = host in proxiedHosts && proxyAvailable()
+        //路由决策可观测: 排查"app 内仍 404"类问题必须知道实际走了哪条路
+        LogUtils.d(TAG, "http路由: $host → ${if (viaProxy) "proxy($PROXY_HOST:$PROXY_PORT)" else "direct"}")
+        return if (viaProxy) proxyClient else directClient
+    }
+
     /** 探测一个 HTTP 地址：任何响应（含 5xx）都视为服务存在；401/403 为 key 无效，生图同样会失败，视为不可达 */
     private suspend fun probeHttp(url: String, token: String?): Boolean {
         return try {
             withTimeoutOrNull(8_000L) {
                 val builder = Request.Builder().url(url)
                 if (token != null) builder.header("Authorization", "Bearer $token")
-                okHttpClient.newCall(builder.build()).execute().use { it.code !in 401..403 }
+                clientFor(url).newCall(builder.build()).execute().use { it.code !in 401..403 }
             } ?: false
         } catch (e: Exception) {
             false
         }
     }
+
+    /** 探活并检查 models 列表里是否包含指定模型(如 mybestvision) */
+    private suspend fun probeModelsContains(url: String, token: String, modelId: String): Boolean {
+        return try {
+            withTimeoutOrNull(10_000L) {
+                val builder = Request.Builder().url(url)
+                builder.header("Authorization", "Bearer $token")
+                clientFor(url).newCall(builder.build()).execute().use { resp ->
+                    if (resp.code !in 200..299) return@use false
+                    val body = resp.body?.string() ?: return@use false
+                    body.contains(modelId, ignoreCase = true)
+                }
+            } ?: false
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    /** 各 host 上 mybestvision 模型的可用性(探活结果, 供诊断/日志) */
+    private val mbvAvailableHosts = ConcurrentHashMap<String, Boolean>()
 
     /**
      * 全渠道探活：omni win/cat/win-local 网关 + pony/qwen 生图服务（本机、tailscale win 机候选）。
@@ -153,14 +339,21 @@ object PicGenManager {
         //探活防误杀: models 端点慢/503 ≠ 生图坏(win 实测生图 4.8s 而 models 8s 超时),
         //10 分钟内有 omni 生图成功时, 探活失败也保持渠道开启
         val freshSuccess = System.currentTimeMillis() - omniLastSuccessAt < OMNI_FRESH_SUCCESS_MS
+        //mybestvision 专项检测: 查 /v1/models 返回里是否含 mybestvision, 比单纯 HTTP 可达更准确
+        val mbvStatus = mutableMapOf<String, Boolean>()  //hostName -> mybestvision 可用
         for (host in PicGenChannels.OMNI_HOSTS) {
-            val reachable = probeHttp("${host.base}/v1/models", host.token) || freshSuccess
+            val modelsOk = probeModelsContains("${host.base}/v1/models", host.token, "mybestvision")
+            val reachable = modelsOk || probeHttp("${host.base}/v1/models", host.token) || freshSuccess
             when (host.name) {
-                "win" -> winTs = reachable
+                "win" -> { winTs = reachable; if (host.name != "win-local") mbvStatus["win"] = modelsOk }
                 "win-local" -> winLocal = reachable
-                "cat" -> cat = reachable
+                "cat" -> { cat = reachable; mbvStatus["cat"] = modelsOk }
             }
         }
+        //记录 mybestvision 可用性(供诊断/日志)
+        mbvAvailableHosts.clear()
+        mbvAvailableHosts.putAll(mbvStatus)
+        LogUtils.d(TAG, "mybestvision检测: win=${mbvStatus["win"] ?: "未测"} cat=${mbvStatus["cat"] ?: "未测"} (models列表含mybestvision=可用)")
         PicGenConfig.omniWinReachable = winTs || winLocal
         PicGenConfig.omniCatReachable = cat
         //win/cat 网关任一可达即参与生图(mybestvision)，都可用则都启用
@@ -202,7 +395,8 @@ object PicGenManager {
 
     //缓存
     private val cacheDir by lazy { File(appCtx.cacheDir, "picgen").apply { mkdirs() } }
-    private val memCache = object : LruCache<String, Bitmap>(12) {
+    //12→24: 预取视界+容量填充轻松超过 12 张, 当前页位图被挤出后窗口回退读盘(慢且闪)
+    private val memCache = object : LruCache<String, Bitmap>(24) {
         override fun sizeOf(key: String, value: Bitmap): Int = 1
     }
 
@@ -315,7 +509,7 @@ object PicGenManager {
                             val req = Request.Builder().url("${c.base}/v1/models")
                                 .header("Authorization", "Bearer ${c.token}")
                                 .build()
-                            okHttpClient.newCall(req).execute().use { it.isSuccessful }
+                            clientFor("${c.base}/v1/models").newCall(req).execute().use { it.isSuccessful }
                         } == true
                         if (reachable) comboRecovered(c) else comboProbeFail(c)
                     } catch (e: Exception) {
@@ -335,22 +529,34 @@ object PicGenManager {
 
     //omni 生图成败驱动渠道开关: 探活端点不可靠(models 503/慢 ≠ 生图坏),
     //渠道"开"由探活决定, "关"只看连续生图失败
-    @Volatile
-    private var omniFailStreak = 0
+    //连败按 host 隔离: cat 403 不拖累 win, win 断链不拖累 cat(实测教训: 全局计数互相污染)
     @Volatile
     private var omniLastSuccessAt = 0L
-    @Volatile
-    private var omniDisabledUntil = 0L
+    private val omniHostFailStreak = ConcurrentHashMap<String, Int>()
+    private val omniHostDisabledUntil = ConcurrentHashMap<String, Long>()
     private const val OMNI_FAIL_STREAK_MAX = 3          //连败 3 次禁用
     private const val OMNI_DISABLE_MS = 5 * 60_000L     //禁用 5 分钟后由探活/重试恢复
     private const val OMNI_FRESH_SUCCESS_MS = 10 * 60_000L
 
-    /** omni 族当前是否该参与生图(未被连败禁用) */
-    private fun omniAlive(): Boolean = System.currentTimeMillis() >= omniDisabledUntil
+    /** 该 host 上游(归一后)当前是否参与生图(未被连败禁用) */
+    private fun omniHostAlive(hostName: String): Boolean {
+        val up = if (hostName == "win-local") "win" else hostName
+        return System.currentTimeMillis() >= (omniHostDisabledUntil[up] ?: 0L)
+    }
 
-    /** 内网生图"实际"可用: 网关开着且没被连败禁用——agnes_user 是否解禁以此为准 */
+    /** omni 族当前是否该参与生图(至少一个上游未被连败禁用) */
+    private fun omniAlive(): Boolean {
+        val anyOn = PicGenConfig.channelOmniWin || PicGenConfig.channelOmniCat
+        return anyOn && (omniHostAlive("win") || omniHostAlive("cat"))
+    }
+
+    /**
+     * 内网生图"实际"可用——agnes_user 是否解禁以此为准:
+     * 网关活着且 10 分钟内有成功; 网关慢性死亡(无成功也够不到连败禁用)时
+     * agnes_user 照常解禁兜底, 保证阅读有图(实测: cat 254s 慢死期间就绪率掉到 0)
+     */
     private fun omniUsable(): Boolean =
-        (PicGenConfig.channelOmniWin || PicGenConfig.channelOmniCat) && omniAlive()
+        omniAlive() && System.currentTimeMillis() - omniLastSuccessAt < OMNI_FRESH_SUCCESS_MS
 
     //本地生图(pony/qwen sdcpp)单 GPU 串行闸: 2 并发会让两个请求一起排队超时(实测 110s/138s)
     private val localSemaphore = Semaphore(1)
@@ -420,7 +626,7 @@ object PicGenManager {
                 val req = Request.Builder().url("$base/v1/models")
                     .header("Authorization", "Bearer $token")
                     .build()
-                okHttpClient.newCall(req).execute().use { resp ->
+                clientFor("$base/v1/models").newCall(req).execute().use { resp ->
                     code = resp.code
                     if (resp.isSuccessful) resp.body?.string() else null
                 }
@@ -428,10 +634,9 @@ object PicGenManager {
             if (data == null) return ModelsDiscovery(null, code, if (code == null) "超时" else null)
             val obj = parseJson(data) ?: return ModelsDiscovery(null, code, "解析失败")
             val arr = obj.getAsJsonArray("data") ?: return ModelsDiscovery(null, code, "无data")
-            ModelsDiscovery(
-                arr.mapNotNull { it.asJsonObject?.get("id")?.takeIf { id -> !id.isJsonNull }?.asString },
-                code, null
-            )
+            val ids = arr.mapNotNull { it.asJsonObject?.get("id")?.takeIf { id -> !id.isJsonNull }?.asString }
+            LogUtils.d(TAG, "discoverModels $base → ${ids.size}个: ${ids.take(20)}")
+            return ModelsDiscovery(ids, code, null)
         } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException) throw e
             ModelsDiscovery(null, null, e.message ?: e.javaClass.simpleName)
@@ -486,10 +691,17 @@ object PicGenManager {
 
     /** key 管理对话框检测：模型发现 + 摘要模型实测，返回结果描述 */
     suspend fun testService(siteKey: String, token: String): String {
-        //候选 key：用户输入的 key 优先，随后轮换该站全部内置 key（agns 免费站常被风控，
-        //第一个 key 403 不代表服务不可用，必须挨个试）
+        //候选 key：用户输入的 key 优先，随后该站全部用户 key + 内置 key 逐个试——
+        //多行 key 中部分失效(实测 NIM 6个key里2个403)不代表服务不可用, 必须挨个试
         val candidateTokens = buildList {
             if (token.isNotBlank()) add(token)
+            when (siteKey) {
+                "agnes_cn" -> addAll(userKeys(PicGenConfig.agnesKeysCn))
+                "agnes_com" -> addAll(userKeys(PicGenConfig.agnesKeysCom))
+                "sensenova_cn" -> addAll(userKeys(PicGenConfig.sensenovaKeysCn))
+                "sensenova_com" -> addAll(userKeys(PicGenConfig.sensenovaKeysCom))
+                "nim" -> addAll(userKeys(PicGenConfig.nimKeys))
+            }
             if (siteKey == "agnes_cn" || siteKey == "agnes_com") {
                 addAll(PicGenChannels.AGNES_SITES.first { it.key == siteKey }.tokens)
             }
@@ -498,6 +710,10 @@ object PicGenManager {
         var lastFail: String? = null
         for (tk in candidateTokens) {
             val r = testServiceOnce(siteKey, tk)
+            //检测结果进 logcat+进化日志: 弹窗文案外部工具看不到, 排查模拟器网络问题时必须
+            //安全修复(1.2.99): key 尾号不再进 LogUtils(可落盘), evoLog 无尾号本来安全
+            LogUtils.d(TAG, "服务检测[$siteKey]: $r")
+            evoLog("服务检测[$siteKey]: $r")
             if (r.contains("✓")) return r
             lastFail = r
         }
@@ -534,10 +750,34 @@ object PicGenManager {
                     okModel = m
                     break
                 }
+                //实测破案: sensenova /v1/models 列出幽灵模型(404 not found)与
+                //key 套餐无权限模型(quota exhausted code 8)——挨个试完全失败像渠道挂了,
+                //实际只有少数模型可用。提前终止: 明确提示而非刷满失败列表
+                if (lastRes?.contains("entitlement exhausted") == true ||
+                    lastRes?.contains("quota_exceeded") == true
+                ) {
+                    return "$siteKey: ✗ key套餐无此模型权限($m): $lastRes · /v1/models 列表含未开放模型, " +
+                        "可用模型需在商汤控制台确认套餐范围"
+                }
             }
             if (okModel != null) {
+                //文生图模型实测: 发现的 image 候选逐个真实出图验证(自行检测模型能力, 不靠名字猜)
+                val imageResults = ArrayList<String>()
+                svc?.image?.take(3)?.forEach { im ->
+                    val t1 = System.currentTimeMillis()
+                    val r = try {
+                        imageOpenai(base, token, im, "a simple red apple")
+                    } catch (e: Exception) {
+                        if (e is kotlinx.coroutines.CancellationException) throw e
+                        null
+                    }
+                    imageResults.add(
+                        if (r != null) "$im=${(System.currentTimeMillis() - t1) / 1000}s✓" else "$im✗"
+                    )
+                }
                 "$siteKey: ✓ ${ms}ms · 发现模型${disc.ids?.size ?: 0}个(图${svc?.image?.size ?: 0}/文${svc?.chat?.size ?: 0}) " +
-                    "摘要模型[$okModel] · 实测 $lastRes"
+                    "摘要模型[$okModel] · 实测 $lastRes" +
+                    if (imageResults.isEmpty()) "" else " · 图实测[${imageResults.joinToString(", ")}]"
             } else {
                 "$siteKey: ✗ 试了${attempts.size}个模型全失败(最后 $lastModel) ${lastRes ?: "无响应"} " +
                     "· 发现: HTTP ${disc.httpCode ?: "-"} ${disc.err ?: ""}"
@@ -573,39 +813,357 @@ object PicGenManager {
         return ((genMs + readMs - 1) / readMs).toInt().coerceIn(1, 10)
     }
 
-    // ---- 滚动预取调度：全部参数实时从记录推导 ----
+    // ---- 进化旋钮: 运行中可调的调度参数, 由进化控制器(LLM 辅助)按就绪率反馈自动调节 ----
+    @Volatile var knobMaxConcurrent = MAX_CONCURRENT   //1..5 并发任务上限
+    @Volatile var knobHorizonPad = 6                    //2..10 视界 = stride + pad
+    @Volatile var knobFill = 1                          //0/1 空闲容量填充更远页
+    @Volatile var knobBackoffSec = 60                   //20..120 失败退避(秒)
+
+    /** 当前旋钮值快照(调试日志+LLM 输入用) */
+    fun knobs(): String = "maxConcurrent=$knobMaxConcurrent horizonPad=$knobHorizonPad fill=$knobFill backoffSec=$knobBackoffSec"
+
+    // ---- 进化控制器: 运行中把调度统计发给大模型, 由大模型调旋钮, 就绪率对比决定保留/回滚 ----
+    //无 LLM 通道时退化为本地爬山: 就绪率降了回滚上一次调整, 升了保留并试探
+    private var lastReadyRate = -1
+    private var lastKnobs = ""
+
+    /** 应用一组旋钮值(带范围钳制) */
+    private fun applyKnobs(mc: Int, hp: Int, fill: Int, bs: Int) {
+        knobMaxConcurrent = mc.coerceIn(1, MAX_CONCURRENT)
+        knobHorizonPad = hp.coerceIn(2, 10)
+        knobFill = fill.coerceIn(0, 1)
+        knobBackoffSec = bs.coerceIn(20, 120)
+    }
+
+    private fun snapshotKnobs(): String = knobs()
+
+    // ---- 内置改进库: 历史改进措施沉淀为运行时可执行的动作, 由诊断信号触发, LLM 参与选择 ----
+    data class Diagnosis(
+        val signal: String,     //诊断信号描述
+        val facts: String       //支撑数据
+    )
+
+    /** 运行诊断: 从当前统计推导系统状态, 返回诊断列表(喂给 LLM 选处方) */
+    private fun diagnose(): List<Diagnosis> {
+        val out = ArrayList<Diagnosis>()
+        val rate = avgReadyRate()
+        val g = avgGenTimeMs()
+        //1. 慢性死亡渠道: omni host 模型平均耗时 >90s 仍参与(只诊断 omni——云端用户key渠道是兜底不许禁)
+        for (up in listOf("win", "cat")) {
+            val entry = modelTimes.entries.firstOrNull { it.key.startsWith("$up|") }
+            val avg = entry?.let { synchronized(it.value) { if (it.value.isEmpty()) 0L else it.value.sum() / it.value.size } } ?: 0L
+            if (avg > 90_000L && omniHostAlive(up)) out.add(Diagnosis("慢渠道活跃", "$up=${avg / 1000}s"))
+        }
+        //2. 生图远慢于翻页: 就绪率必然低
+        if (g > 0 && g > avgReadMs() * 3) out.add(Diagnosis("生图远慢于翻页", "G=${g / 1000}s vs R=${avgReadMs() / 1000}s"))
+        //3. 就绪率低迷
+        if (rate in 0..30) out.add(Diagnosis("就绪率低", "$rate%(${readyScoresCount()}样本)"))
+        //4. 失败页堆积
+        if (lastFailAt.size >= 3) out.add(Diagnosis("失败页堆积", "${lastFailAt.size}页"))
+        //5. 并发未用满
+        if (jobs.size < knobMaxConcurrent - 1 && lastPages.count { !isReady(it.first) } > jobs.size) {
+            out.add(Diagnosis("并发闲置", "jobs=${jobs.size}/${knobMaxConcurrent}"))
+        }
+        return out
+    }
+
+    /** 改进措施执行器: 按措施 ID 执行(全部来自历史成功改进, 参数带范围钳制) */
+    private fun executeMeasure(id: String, arg: Int): String {
+        return when (id) {
+            "disableSlowHost" -> {           //R01: 慢渠道快速禁用
+                //只作用于 omni 网关 host(win/cat)——agnes/sensenova/nim 是用户 key 云端兜底渠道,
+                //不许此措施触碰(实测教训: LLM按诊断选措施后执行器按前缀匹配误杀了唯一稳定的agnes_user,
+                //全部渠道被禁, 就绪率掉0); 且不许禁用最后活着的omni host
+                val aliveBefore = listOf("win", "cat").filter { omniHostAlive(it) }
+                var disabled = 0
+                for (up in aliveBefore) {
+                    val entry = modelTimes.entries.firstOrNull { it.key.startsWith("$up|") }
+                    val avg = entry?.let { synchronized(it.value) { if (it.value.isEmpty()) 0L else it.value.sum() / it.value.size } } ?: 0L
+                    if (avg > arg * 1000L && aliveBefore.size - disabled > 1) {
+                        omniHostFailStreak[up] = OMNI_FAIL_STREAK_MAX
+                        omniHostDisabledUntil[up] = System.currentTimeMillis() + OMNI_DISABLE_MS
+                        disabled++
+                    }
+                }
+                if (disabled > 0) "禁用>=${arg}s的慢渠道×$disabled" else "无>=${arg}s的慢渠道(保护兜底渠道)"
+            }
+            "extendHorizon" -> {             //扩大预取视界
+                knobHorizonPad = (knobHorizonPad + arg).coerceIn(2, 10)
+                "视界pad→${knobHorizonPad}"
+            }
+            "shrinkBackoff" -> {             //缩短失败退避加速补图
+                knobBackoffSec = (knobBackoffSec - arg).coerceIn(20, 120)
+                "退避→${knobBackoffSec}s"
+            }
+            "fillMore" -> {                  //开容量填充
+                knobFill = 1; "容量填充开启"
+            }
+            "raiseConcurrent" -> {           //提并发
+                knobMaxConcurrent = (knobMaxConcurrent + arg).coerceIn(1, MAX_CONCURRENT)
+                "并发→${knobMaxConcurrent}"
+            }
+            else -> "未知措施$id"
+        }
+    }
+
+    /**
+     * 进化一步(每 3 分钟由循环调用):
+     * 1. 有就绪率样本时, 与上次对比: 变差 → 回滚上一组旋钮
+     * 2. 诊断当前系统状态 → 连同旋钮/统计发给 LLM
+     * 3. LLM 输出: 旋钮调参 JSON + 从内置改进库选择措施
+     * 4. 执行; LLM 不可用 → 按诊断信号本地执行默认处方
+     */
+    private suspend fun evolveStep() {
+        val rate = avgReadyRate()
+        val diags = diagnose()
+        val diagText = if (diags.isEmpty()) "无异常" else diags.joinToString("; ") { "${it.signal}(${it.facts})" }
+
+        // ---- 第一层: 策略自进化(StrategyEvolver, 独立策略库+A/B评估) ----
+        //优先于 LLM: 策略库记录了本环境实测最优参数组合, 重启即复用;
+        //LLM 咨询继续作为第二层记录(诊断+运行数据+回答进进化日志, 供 ZCode 分析)
+        try {
+            val next = StrategyEvolver.evolve(rate, diagText)
+            if (next != null) {
+                applyKnobs(next.maxConcurrent, next.horizonPad, next.fill, next.backoffSec)
+                lastKnobs = snapshotKnobs()
+                evoLog("进化应用: 策略库[${next.key()}] (就绪率$rate%, 诊断[$diagText])")
+                LogUtils.d(TAG, "进化: 策略库应用 ${next.key()} (就绪率$rate%)")
+            }
+        } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+        }
+
+        // ---- 第二层: LLM 咨询(记录为主, 措施仍可执行) ----
+        lastReadyRate = rate
+        val models = modelTimes.entries.take(6).joinToString(", ") { (k, q) ->
+            val avg = synchronized(q) { if (q.isEmpty()) 0L else q.sum() / q.size }
+            "$k=${avg / 1000}s"
+        }
+        val prompt = """你是移动阅读应用的图片预取调度优化器。根据诊断和运行数据, 输出改进措施。
+当前参数: ${knobs()}
+诊断: $diagText
+运行数据: 就绪率=$rate%, 平均阅读=${avgReadMs() / 1000}s/页, 平均生图=${avgGenTimeMs() / 1000}s/张, 模型耗时[$models], 失败页${lastFailAt.size}个, 进行中${jobs.size}任务
+可用措施: disableSlowHost(禁用慢渠道, arg=耗时阈值秒), extendHorizon(扩大视界, arg=页数), shrinkBackoff(缩短退避, arg=秒), fillMore(开容量填充), raiseConcurrent(提并发, arg=数量)
+输出一行 JSON: {"maxConcurrent":N,"horizonPad":N,"fill":0或1,"backoffSec":N,"measures":[{"id":"措施名","arg":N}]}"""
+        var applied = false
+        try {
+            val resp = chatRace(prompt)
+            if (resp != null) {
+                evoLog("LLM 咨询: 诊断[$diagText] → 回答: ${resp.take(500)}")
+                //剥 Markdown 代码块围栏(LLM 常包裹 ```json ... ```); 围栏文字在 { 之前不影响提取
+                val cleaned = resp.replace("```", "")
+                //嵌套花括号的安全提取: 找第一个 '{' 起到与之配平的 '}'(LLM 回答可能含 measures 数组,
+                //原 \{[^}]*\} 在嵌套处截断导致解析失败静默落本地处方)
+                val jsonStr = run {
+                    val start = cleaned.indexOf('{')
+                    if (start < 0) null else {
+                        var depth = 0
+                        var end = -1
+                        for (i in start until cleaned.length) {
+                            when (cleaned[i]) {
+                                '{' -> depth++
+                                '}' -> { depth--; if (depth == 0) { end = i; break } }
+                            }
+                        }
+                        if (end > start) cleaned.substring(start, end + 1) else null
+                    }
+                }
+                if (jsonStr != null) {
+                    val obj = parseJson(jsonStr)
+                    if (obj != null) {
+                        val mc = obj.get("maxConcurrent")?.asInt ?: knobMaxConcurrent
+                        val hp = obj.get("horizonPad")?.asInt ?: knobHorizonPad
+                        val fl = obj.get("fill")?.asInt ?: knobFill
+                        val bs = obj.get("backoffSec")?.asInt ?: knobBackoffSec
+                        lastKnobs = snapshotKnobs()
+                        applyKnobs(mc, hp, fl, bs)
+                        //执行改进库措施
+                        val results = ArrayList<String>()
+                        obj.getAsJsonArray("measures")?.forEach { el ->
+                            val m = el.asJsonObject
+                            val id = m.get("id")?.asString ?: return@forEach
+                            val arg = m.get("arg")?.asInt ?: 0
+                            results.add(executeMeasure(id, arg))
+                        }
+                        applied = true
+                        LogUtils.d(TAG, "进化: LLM诊断调参 ${knobs()} + 措施[${results.joinToString(",")}](就绪率$rate%)")
+                        evoLog("进化应用: LLM调参 ${knobs()} + 措施[${results.joinToString(",")}](就绪率$rate%)")
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+        }
+        if (!applied) {
+            //LLM 不可用: 按诊断信号执行本地默认处方
+            lastKnobs = snapshotKnobs()
+            val done = ArrayList<String>()
+            for (d in diags) {
+                when (d.signal) {
+                    "慢渠道活跃" -> done.add(executeMeasure("disableSlowHost", 90))
+                    "就绪率低" -> { done.add(executeMeasure("extendHorizon", 2)); done.add(executeMeasure("shrinkBackoff", 15)) }
+                    "失败页堆积" -> done.add(executeMeasure("shrinkBackoff", 15))
+                    "并发闲置" -> done.add(executeMeasure("raiseConcurrent", 1))
+                    "生图远慢于翻页" -> done.add(executeMeasure("fillMore", 0))
+                }
+            }
+            if (done.isEmpty()) {
+                applyKnobs(
+                    knobMaxConcurrent + listOf(-1, 0, 1).random(),
+                    knobHorizonPad + listOf(-1, 0, 1).random(),
+                    knobFill,
+                    knobBackoffSec + listOf(-10, 0, 10).random()
+                )
+                done.add("爬山试探 ${knobs()}")
+            }
+            LogUtils.d(TAG, "进化: 本地处方[${done.joinToString(",")}](就绪率$rate%)")
+            evoLog("进化应用: 本地处方[${done.joinToString(",")}](就绪率$rate%)")
+        }
+    }
+
+    private fun startEvolutionLoop() {
+        scope.launch {
+            while (true) {
+                kotlinx.coroutines.delay(3 * 60_000L)
+                if (!PicGenConfig.windowShow) continue
+                evoSnapshot()
+                if (readyScoresCount() < 5) continue  //样本不足不调
+                try { evolveStep() } catch (e: Exception) { /* 进化失败不影响阅读 */ }
+                saveStats()
+            }
+        }
+    }
+
+    private fun readyScoresCount(): Int = synchronized(readyScores) { readyScores.size }
+
+    // ---- 进化日志: 运行数据+LLM 咨询结果持久化, 供外部工具(adb)读取分析 ----
+    //写在 external files dir(adb 可直接 pull): /sdcard/Android/data/io.legado.app.debug/files/picgen_evolution.log
+    //按天滚动保留最近 1MB; ZCode 定时读取用于整体改进
+    private val evoLogFile: File by lazy {
+        File(appCtx.getExternalFilesDir(null) ?: appCtx.filesDir, "picgen_evolution.log").apply {
+            parentFile?.mkdirs()
+        }
+    }
+
+    /** 追加一条进化日志(统计快照+LLM 输出/发现) */
+    private fun evoLog(entry: String) {
+        try {
+            if (evoLogFile.length() > 1_000_000L) {
+                evoLogFile.delete()  //超 1MB 清空重来(按需保留近期)
+            }
+            evoLogFile.appendText(
+                "[${java.text.SimpleDateFormat("MM-dd HH:mm:ss", java.util.Locale.US).format(java.util.Date())}] $entry\n"
+            )
+        } catch (e: Exception) {
+            //外部存储不可用静默跳过
+        }
+    }
+
+    /** 周期统计快照写入进化日志(每 10 分钟与进化循环同步) */
+    private fun evoSnapshot() {
+        val rate = avgReadyRate()
+        val models = modelTimes.entries.take(8).joinToString(", ") { (k, q) ->
+            val avg = synchronized(q) { if (q.isEmpty()) 0L else q.sum() / q.size }
+            "$k=${avg / 1000}s(n${q.size})"
+        }
+        val fails = lastFailAt.entries.joinToString(", ") { (k, v) ->
+            "距上次失败${(System.currentTimeMillis() - v) / 1000}s"
+        }
+        evoLog(
+            "统计: 就绪率=$rate%(${readyScoresCount()}样本) R=${avgReadMs() / 1000}s/页 G=${avgGenTimeMs() / 1000}s/张 " +
+                "视界=${prefetchHorizon()}页 旋钮[${knobs()}] size=$dynamicSizePx\n" +
+                "  模型耗时: $models\n" +
+                "  失败页: ${lastFailAt.size}个($fails)"
+        )
+    }
+
+    // ---- 就绪率统计: 图片是否在阅读时间内出现(100/50/25/0 四档) ----
+    //翻页时结算上一页: 翻到瞬间已就绪=100%; 读完一半前出现=50%;
+    //一半后出现=25%; 读完也没出现=0。滑动窗口最近 20 页, 显示在图片窗口左上角
+    private val readyScores = ArrayDeque<Float>(20)
+    private var scoreKey: String? = null      //正在阅读的页 key
+    private var scoreShownAt = 0L              //该页图片就绪时刻(0=未就绪)
+    private var scoreReadyAtShow = false       //翻到该页瞬间图片是否已就绪
+
+    /** 翻页时调用: 结算上一页得分(用翻页间隔=阅读时长), 开始记录新页 */
+    fun onPageTurned(currentKey: String?, readMs: Long) {
+        //结算上一页: 阅读时长取本页翻页间隔(与 recordPageRead 同源)
+        //读者停留超 5 分钟不算阅读(样本会污染就绪率窗口, 冻结诊断)
+        val prevKey = scoreKey
+        if (prevKey != null && readMs > 0 && readMs <= 5 * 60_000L) {
+            val now = System.currentTimeMillis()
+            val score = when {
+                scoreReadyAtShow -> 100f                    //翻到瞬间已有图
+                scoreShownAt > 0L -> {
+                    //图中途出现: 阅读时长一半之前=50, 之后=25
+                    if (now - scoreShownAt <= readMs / 2) 50f else 25f
+                }
+                isReady(prevKey) -> 50f                      //结算时才发现已就绪(回调错过)
+                else -> 0f                                  //读完也没出现
+            }
+            synchronized(readyScores) {
+                readyScores.addLast(score)
+                if (readyScores.size > 20) readyScores.removeFirst()
+            }
+        }
+        //开始记录新页
+        scoreKey = currentKey
+        scoreReadyAtShow = currentKey != null && isReady(currentKey)
+        scoreShownAt = if (scoreReadyAtShow) System.currentTimeMillis() else 0L
+    }
+
+    /** 图片就绪回调时调用: 记录当前页图片出现时刻 */
+    fun onImageShown(cacheKey: String) {
+        if (cacheKey == scoreKey && scoreShownAt == 0L) {
+            scoreShownAt = System.currentTimeMillis()
+        }
+    }
+
+    /** 最近 20 页平均就绪率(0~100), 供图片窗口左上角显示 */
+    fun avgReadyRate(): Int = synchronized(readyScores) {
+        if (readyScores.isEmpty()) -1 else (readyScores.sum() / readyScores.size).toInt()
+    }
     //R = 最近10次翻页间隔均值(阅读速度); G = 最近6次生图耗时均值(生图速度)
     //页在距离 d 处, 读者预计 d×R 后到达; 截止判据: 预计就绪时间(G×排队系数) ≤ d×R
     //无数据时 R/G 用保守默认值, 随记录积累自动收敛到真实节奏
     private var lastPages: List<Pair<String, String>> = emptyList()
     private val lastFailAt = ConcurrentHashMap<String, Long>()
+    private val lastFailBackoff = ConcurrentHashMap<String, Long>()  //页级指数退避(重排风暴防烧超时)
     private const val RETRY_BACKOFF_MS = 60_000L
     private const val DEFAULT_READ_MS = 8_000L
     private const val DEFAULT_GEN_MS = 30_000L
 
-    /** 预取视界(页数): 步长+6, 随 R/G 实时变化, 封顶 20 */
+    /** 预取视界(页数): 步长+pad(旋钮), 随 R/G 实时变化, 封顶 20 */
     fun prefetchHorizon(): Int {
         val stride = sparseStride()
-        return (stride + 6).coerceIn(6, 20)
+        return (stride + knobHorizonPad).coerceIn(6, 20)
     }
+
+    //上一轮可见页 key: 翻页时上一轮的在途任务保留至完成(翻回时直接命中缓存, 不重头生成)
+    @Volatile
+    private var prevVisibleKeys: Set<String> = emptySet()
 
     fun onVisiblePagesChanged(pages: List<Pair<String, String>>) {
         if (!PicGenConfig.windowShow) return
+        //所有可见页 key(含短文本页): 用于任务取消判断, 避免误取消当前页的生成任务
+        val allKeys = pages.filter { it.second.isNotBlank() }.map { it.first }.toSet()
         val cleaned = pages.filter { it.second.isNotBlank() }
             .map { (key, text) -> key to text }
             .filter { it.second.length >= 20 }
-        if (cleaned.isEmpty()) return
-        lastPages = cleaned
+        if (cleaned.isEmpty() && allKeys.isEmpty()) return
+        lastPages = if (cleaned.isNotEmpty()) cleaned else pages.filter { it.second.isNotBlank() }.map { it.first to it.second }
         scope.launch {
-            val keys = cleaned.map { it.first }.toSet()
-            //diff：停掉不再需要的任务
+            //diff：停掉不再需要的任务。上一轮可见页的在途任务保留至完成——
+            //翻页后上一页的图可能马上被翻回看, 取消等于浪费已投入的生图算力(翻回时转圈重生成)
+            val keep = allKeys + prevVisibleKeys
             jobsMutex.withLock {
-                val toCancel = jobs.filterKeys { it !in keys }
+                val toCancel = jobs.filterKeys { it !in keep }
                 toCancel.values.forEach { it.cancel() }
                 toCancel.keys.forEach { jobs.remove(it) }
             }
+            prevVisibleKeys = allKeys
             //动态分辨率：综合 就绪度 + 近期生图耗时 决策
-            dynamicSizePx = decideSize(keys)
+            dynamicSizePx = decideSize(allKeys)
             prefetchPass()
         }
     }
@@ -629,19 +1187,24 @@ object PicGenManager {
         var active = jobs.size
 
         //排序辅助: 页距离 i(0=当前页), 截止判据
+        //排队等待按在途任务数估(原 active>=上限才算排队——5槽跑1个也按无排队, ETA严重低估);
+        //G 用成功样本均值优先(慢失败样本会把均值抬到 45s+, 截止窗收缩到 8 页外, 快速阅读时全不排)
         fun deadlineOk(dist: Int, active: Int): Boolean {
-            val queueWait = if (active >= MAX_CONCURRENT) G else 0L
-            val readyIn = queueWait + G
+            val g = successGenTimeMs().takeIf { it > 0 } ?: G
+            val queueWait = active.coerceAtLeast(0) * g / 2   //每在途任务按半张图估排队
+            val readyIn = queueWait + g
             return readyIn <= dist * R
         }
 
-        //第一优先: 当前页 + 下一页
+        //第一优先: 当前页 + 下一页——当前页无视并发限制强制调度(用户正在看这页)
         for (i in 0..1.coerceAtMost(pages.size - 1)) {
             val (key, text) = pages[i]
             if (isReady(key)) { ready++; continue }
             if (jobs.containsKey(key)) continue
-            if (now - (lastFailAt[key] ?: 0L) < RETRY_BACKOFF_MS) continue
-            if (active >= MAX_CONCURRENT) break
+            //当前页退避封顶 20s: 用户正盯着这页, 瞬时失败要尽快重试(全局退避最长 5min 太久)
+            val backoff = if (i == 0) 20_000L else (lastFailBackoff[key] ?: knobBackoffSec * 1000L)
+            if (now - (lastFailAt[key] ?: 0L) < backoff) continue
+            if (i > 0 && active >= knobMaxConcurrent) break  //下一页及以后受并发限制; 当前页(i=0)强制排
             genFor(key, text); active++; scheduled++
         }
         //第二优先: 截止时间内能就绪的页(距离升序)
@@ -651,27 +1214,30 @@ object PicGenManager {
             val text = page.second
             if (isReady(key)) continue
             if (jobs.containsKey(key)) continue
-            if (now - (lastFailAt[key] ?: 0L) < RETRY_BACKOFF_MS) continue
-            if (active >= MAX_CONCURRENT) break
+            if (now - (lastFailAt[key] ?: 0L) < (lastFailBackoff[key] ?: knobBackoffSec * 1000L)) continue
+            if (active >= knobMaxConcurrent) break
             if (deadlineOk(i, active)) {
                 genFor(key, text); active++; scheduled++
             }
         }
         //容量填充: 剩余槽位调度更远页(即使会迟到, 也进缓存供回看/停留);
-        //留 1 个空槽给后续截止页, 防止晚到图占满饿死准时图
-        for ((i, page) in pages.withIndex()) {
-            val key = page.first
-            val text = page.second
-            if (isReady(key)) continue
-            if (jobs.containsKey(key)) continue
-            if (now - (lastFailAt[key] ?: 0L) < RETRY_BACKOFF_MS) continue
-            if (active >= MAX_CONCURRENT - 1) break
-            if (i <= 1 || deadlineOk(i, active)) continue  //已在前面调度过
-            genFor(key, text); active++; scheduled++; skipped++
+        //留 1 个空槽给后续截止页, 防止晚到图占满饿死准时图; 旋钮可关
+        if (knobFill > 0) {
+            for ((i, page) in pages.withIndex()) {
+                val key = page.first
+                val text = page.second
+                if (isReady(key)) continue
+                if (jobs.containsKey(key)) continue
+                if (now - (lastFailAt[key] ?: 0L) < (lastFailBackoff[key] ?: knobBackoffSec * 1000L)) continue
+                if (active >= knobMaxConcurrent - 1) break
+                //近页(i<=3)无条件填充: 读者马上要看, 迟到也比不排强(原按截止过滤, 快速阅读时全不排)
+                if (i <= 3 || deadlineOk(i, active)) continue  //满足截止的已在第二优先级排过
+                genFor(key, text); active++; scheduled++; skipped++
+            }
         }
         if (scheduled > 0 || ready > 0) {
             LogUtils.d(TAG, "预取调度: 新排$scheduled 已就绪$ready 满载跳过$skipped " +
-                "(R=${R / 1000}s/页 G=${G / 1000}s/张 视界=${prefetchHorizon()}页 并发$active/${MAX_CONCURRENT} size=$dynamicSizePx)")
+                "(R=${R / 1000}s/页 G=${G / 1000}s/张 视界=${prefetchHorizon()}页 并发$active/${knobMaxConcurrent} size=$dynamicSizePx)")
         }
     }
 
@@ -699,6 +1265,12 @@ object PicGenManager {
             if (genTimes.size > 6) genTimes.removeFirst()
         }
         LogUtils.d(TAG, "gen time: ${ms}ms via $source size=$dynamicSizePx")
+    }
+
+    /** 记录一次成功生图耗时(截止判据专用, 不掺失败样本) */
+    private fun recordSuccess(ms: Long, source: String) {
+        recordGenTime(ms, source)
+        recordSuccessGenTime(ms)
     }
 
     /** 按组合记录最近 10 次耗时（base+token 维度，竞速各组合在 imageOpenai/localTxt2Img 成功处调用） */
@@ -737,14 +1309,25 @@ object PicGenManager {
 
     // ---- 模型级调度：每(base, model) 最近 5 次生图耗时 → ETA 排序, 最快模型优先占用并发闸 ----
     private val modelTimes = ConcurrentHashMap<String, ArrayDeque<Long>>() //key "base|model"
+    private val modelSampleAt = ConcurrentHashMap<String, Long>()          //key 最新样本时间戳(数据新鲜度)
     private const val ETA_UNKNOWN_MS = 60_000L  //无实测数据模型的预估耗时(排在已知快模型之后)
 
     data class Quadruple<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 
     /** 记录一次(base, model)生图耗时(成功/真实慢失败都记, 秒回失败由调用方过滤) */
     private fun recordModelTime(base: String, model: String, ms: Long) {
-        val q = modelTimes.getOrPut("$base|$model") { ArrayDeque(5) }
+        val key = "$base|$model"
+        modelSampleAt[key] = System.currentTimeMillis()
+        val q = modelTimes.getOrPut(key) { ArrayDeque(5) }
         synchronized(q) {
+            //样本过期: 同渠道出现明显更快的新样本时, 丢弃旧的超时样本——
+            //服务重启后历史慢样本(实测 532s×5)还会陪跑禁用好渠道数轮, 保护误触发
+            if (ms < 30_000L) {
+                val it = q.iterator()
+                while (it.hasNext()) {
+                    if (it.next() > 90_000L) it.remove()
+                }
+            }
             q.addLast(ms)
             if (q.size > 5) q.removeFirst()
         }
@@ -787,9 +1370,12 @@ object PicGenManager {
                     arr.forEach { e -> if (!e.isJsonNull) q.addLast(e.asLong) }
                     while (q.size > 5) q.removeFirst()
                 }
+                //恢复的样本标记为过期: 持久化的死样本(实测 532s×5)不得在新会话触发保护禁用,
+                //让渠道先试探, 新样本自然刷新(修复 qwen 重启后仍被历史永久禁用的死锁)
+                modelSampleAt[k] = 0L
             }
             obj.getAsJsonArray("reads")?.forEach { e -> if (!e.isJsonNull) recordPageRead(e.asLong) }
-            LogUtils.d(TAG, "统计恢复: 模型${modelTimes.size}组(阅读${readTimes.size}样本)")
+            LogUtils.d(TAG, "统计恢复: 模型${modelTimes.size}组(阅读${readTimes.size}样本, 全部标记过期待试探)")
         } catch (e: Exception) {
             //坏档直接弃用
         }
@@ -881,6 +1467,21 @@ object PicGenManager {
         }
     }
 
+    //成功样本单独窗口: 截止判据用成功均值(慢失败样本会把 avgGenTimeMs 抬到 45s+,
+    //快速阅读(R=6s)时截止窗收缩到 8 页外, 视界内全不排, 就绪率崩 0)
+    private val successGenTimes = ArrayDeque<Long>(6)
+    private fun recordSuccessGenTime(ms: Long) {
+        synchronized(genTimesMutex) {
+            successGenTimes.addLast(ms)
+            if (successGenTimes.size > 6) successGenTimes.removeFirst()
+        }
+    }
+
+    /** 近期成功生图均值, 无样本返回 0 */
+    private fun successGenTimeMs(): Long = synchronized(genTimesMutex) {
+        if (successGenTimes.isEmpty()) 0L else successGenTimes.sum() / successGenTimes.size
+    }
+
     /**
      * 动态分辨率决策：综合 就绪度 + 近期耗时
      * - 全部就绪 且 均耗时快(≤FAST_MS)  → 维持高档（够快，质量优先）
@@ -921,8 +1522,7 @@ object PicGenManager {
 
     /** 单页生图：缓存命中直接回调，否则起任务 */
     private suspend fun genFor(cacheKey: String, pageText: String) {
-        if (jobs.containsKey(cacheKey)) return
-        if (jobs.size >= MAX_CONCURRENT) return
+        if (jobs.size >= knobMaxConcurrent) return  //与 prefetchPass 同一旋钮, evolver 降并发时这里同步收紧
         //首次生图前的 key 拦截：tailscale 不可达且无用户 key 时，弹出配置窗口直到填好
         if (userKeyRequired()) {
             withContext(Dispatchers.Main) { onRequestUserKey?.invoke() }
@@ -933,22 +1533,26 @@ object PicGenManager {
                 waited += 2
             }
             if (userKeyRequired()) {
-                withContext(Dispatchers.Main) { onStatus?.invoke(cacheKey, "需先配置生图 key（设置→图片生成→key 管理）") }
+                withContext(Dispatchers.Main + NonCancellable) { onStatus?.invoke(cacheKey, "需先配置生图 key（设置→图片生成→key 管理）") }
                 return
             }
         }
         memCache.get(cacheKey)?.let {
-            withContext(Dispatchers.Main) { onImageReady?.invoke(cacheKey, it, "cache") }
+            withContext(Dispatchers.Main + NonCancellable) { onImageReady?.invoke(cacheKey, it, "cache") }
             return
         }
         val file = File(cacheDir, "$cacheKey.png")
         if (file.exists()) {
             decodeFile(file)?.let { bmp ->
                 memCache.put(cacheKey, bmp)
-                withContext(Dispatchers.Main) { onImageReady?.invoke(cacheKey, bmp, "cache") }
+                withContext(Dispatchers.Main + NonCancellable) { onImageReady?.invoke(cacheKey, bmp, "cache") }
                 return
             }
         }
+        //预占槽位防重复生成: prefetchPass 可能并发跑(翻页触发+10s周期),
+        //若 launch 后才注册, 两个调度方都通过 containsKey 检查 → 同页生成两次/竞态写盘
+        val placeholder = scope.launch { }
+        jobs[cacheKey] = placeholder
         val job = scope.launch {
             var timing = false
             var t0 = 0L
@@ -962,13 +1566,13 @@ object PicGenManager {
                 if (isBlackImage(bytes)) {
                     throw IllegalStateException("生图返回全黑图")
                 }
-                //记录本次生图耗时（滑动窗口，供动态分辨率决策）
-                recordGenTime(System.currentTimeMillis() - t0, source)
+                //记录本次生图耗时（滑动窗口，供动态分辨率决策+截止判据）
+                recordSuccess(System.currentTimeMillis() - t0, source)
                 genInfoCache[cacheKey] = "$source\n$prompt"
                 val bmp = decodeBytes(bytes) ?: throw IllegalStateException("图片解码失败")
                 file.writeBytes(bytes)
                 memCache.put(cacheKey, bmp)
-                withContext(Dispatchers.Main) { onImageReady?.invoke(cacheKey, bmp, source) }
+                withContext(Dispatchers.Main + NonCancellable) { onImageReady?.invoke(cacheKey, bmp, source) }
                 lastFailAt.remove(cacheKey)
             } catch (e: Exception) {
                 //失败也记耗时让降档拿到慢信号——但渠道全冷却的秒回失败不算生图慢, 不记录:
@@ -978,8 +1582,17 @@ object PicGenManager {
                     if (cost >= 5_000L) recordGenTime(cost, "失败")
                 }
                 if (e !is kotlinx.coroutines.CancellationException) {
-                    //失败退避: 记录失败时间, 定时重试循环在退避期后自动补图
-                    lastFailAt[cacheKey] = System.currentTimeMillis()
+                    //失败退避: 记录失败时间, 重试循环在退避期后自动补图;
+                    //3分钟内连续失败退避翻倍(封顶5min): 重排风暴每轮烧满115s超时堵住快渠道,
+                    //指数退避让快渠道(实测agnes 10s)腾槽先出图
+                    val prev = lastFailAt[cacheKey]
+                    val now = System.currentTimeMillis()
+                    val backoff = if (prev != null && now - prev < 3 * 60_000L) {
+                        ((lastFailBackoff[cacheKey] ?: knobBackoffSec * 1000L) * 2)
+                            .coerceAtMost(5 * 60_000L)
+                    } else knobBackoffSec * 1000L
+                    lastFailBackoff[cacheKey] = backoff
+                    lastFailAt[cacheKey] = now
                     val detail = "生图失败: ${e.message}\n页: ${pageText.take(50)}…\n渠道: " +
                         "agnes_cn=${PicGenConfig.channelAgnesCn} agnes_com=${PicGenConfig.channelAgnesCom} " +
                         "omni_win=${PicGenConfig.channelOmniWin} omni_cat=${PicGenConfig.channelOmniCat} " +
@@ -988,15 +1601,20 @@ object PicGenManager {
                         "nim_keys=${userKeys(PicGenConfig.nimKeys).size}"
                     LogUtils.d(TAG, "gen fail: ${e.message}")
                     AppLog.putNotSave(detail, e)
-                    withContext(Dispatchers.Main) {
+                    withContext(Dispatchers.Main + NonCancellable) {
                         onStatus?.invoke(cacheKey, "失败（点击复制）: ${e.message?.take(40)}")
                     }
                 }
             } finally {
                 jobs.remove(cacheKey)
+                //任务结束即时补位: 不等下一轮 10s 调度, 并发槽位尽快用满
+                if (PicGenConfig.windowShow && lastPages.isNotEmpty()) {
+                    try { prefetchPass() } catch (e: Exception) { /* 补位失败无妨 */ }
+                }
             }
         }
         jobs[cacheKey] = job
+        placeholder.cancel()
     }
 
     /**
@@ -1185,8 +1803,12 @@ object PicGenManager {
             val data = withTimeoutOrNull(CHAT_TIMEOUT_MS) {
                 postJsonRequest("$base/v1/chat/completions", body, token)
             } ?: return "超时"
-            val obj = parseJson(data) ?: return "响应解析失败"
-            val choices = obj.getAsJsonArray("choices") ?: return "无choices"
+            val obj = parseJson(data) ?: return "响应解析失败: ${data.take(120)}"
+            val choices = obj.getAsJsonArray("choices") ?: run {
+                //非200响应体进进化日志: 排查模拟器与直连环境差异(实测 com 站模拟器内404而直连200)
+                evoLog("testChat 404详情: $base $model → ${data.take(200)}")
+                return "无choices(${data.take(60)})"
+            }
             val message = choices[0]?.asJsonObject?.getAsJsonObject("message")
             val text = message?.get("content")?.takeIf { !it.isJsonNull }?.asString
             //DeepSeek 等推理型模型把内容放在 reasoning_content，HTTP 200 即视为服务可用
@@ -1202,6 +1824,8 @@ object PicGenManager {
             }
         } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException) throw e
+            //非200异常(HTTP 404等)消息进进化日志, 排查环境差异
+            evoLog("testChat 异常: $base $model → ${e.message}")
             e.message ?: e.javaClass.simpleName
         }
     }
@@ -1265,6 +1889,16 @@ object PicGenManager {
     @Volatile
     private var snRR = 0
 
+    /** 网络型失败(连接错误): 切网/代理不可达造成, 不代表渠道坏——不计入冷却与连败,
+     *  否则切网一次就把好渠道冷却 45s/下线, 恢复后仍傻等。业务型失败(4xx/5xx/黑图)照常计 */
+    private fun isNetworkError(e: Exception): Boolean {
+        val msg = (e.message ?: "").lowercase()
+        return e is java.net.ConnectException || e is java.net.SocketTimeoutException ||
+            e is java.net.UnknownHostException || e is javax.net.ssl.SSLException ||
+            msg.contains("unable to resolve") || msg.contains("econnrefused") ||
+            msg.contains("etimedout") || msg.contains("econnreset") || msg.contains("超时")
+    }
+
     /** 通用 OpenAI 兼容生图：/v1/images/generations，b64_json 或 url 或 NIM artifacts */
     private suspend fun imageOpenai(base: String, token: String, model: String, prompt: String): Pair<ByteArray, String>? {
         val rkey = "img:$base:${token.takeLast(8)}:$model"
@@ -1301,8 +1935,11 @@ object PicGenManager {
             item.first to model
         } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException) throw e
-            recordFailure(rkey)
-            comboSlow(c)
+            //网络型失败(切网/代理挂)不计冷却不记连败: 渠道本身没坏, 计了会在恢复后傻等
+            if (!isNetworkError(e)) {
+                recordFailure(rkey)
+                comboSlow(c)
+            }
             val cost = System.currentTimeMillis() - t0
             //真实慢失败(超时/挂起)计入模型耗时样本, 让调度器下次跳过该模型
             if (cost >= 5_000L) recordModelTime(base, model, cost)
@@ -1396,19 +2033,37 @@ object PicGenManager {
     }
 
     private suspend fun imageOmniroute(prompt: String): Pair<ByteArray, String>? {
-        val tasks = ArrayList<suspend () -> Pair<ByteArray, String>?>()
+        //mybestvision 优先: 单场竞速内 mybestvision 先起跑, schnell 延迟 8s 加入
+        //(mybestvision win 实测 6.4s 出图, 8s 延迟=胜出后 schnell 根本不起跑, 省配额;
+        // 但 mybestvision 全卡死时 schnell 8s 后仍在同一场竞速内兜底——
+        // 1.2.85 的两轮串行是错的: 第一轮卡住时外层 RACE_TIMEOUT 到点, schnell 永远轮不到)
+        //探活已确认该 host 无 mybestvision 时, 其 mbv 任务不排(models 列表不含=上游未挂载)
+        val mbvTasks = ArrayList<suspend () -> Pair<ByteArray, String>?>()
+        val schnellTasks = ArrayList<suspend () -> Pair<ByteArray, String>?>()
         for (host in PicGenChannels.OMNI_HOSTS) {
+            if (host.name == "win-local") continue
             val chOn = if (host.name == "cat") PicGenConfig.channelOmniCat else PicGenConfig.channelOmniWin
-            if (!chOn || !hostReachable(host)) continue
+            if (!chOn || !hostReachable(host) || !omniHostAlive(host.name)) continue
+            val mbvOk = mbvAvailableHosts[host.name] != false  //未检测过按可用处理
             for (m in PicGenChannels.OMNI_IMAGE_MODELS) {
-                tasks.add {
+                if (m == "mybestvision" && !mbvOk) continue
+                val task: suspend () -> Pair<ByteArray, String>? = {
                     omniOnce(host.base, host.token, host.name, m, prompt)
                 }
+                if (m == "mybestvision") mbvTasks.add(task) else schnellTasks.add(task)
             }
         }
-        if (tasks.isEmpty()) return null
+        if (mbvTasks.isEmpty() && schnellTasks.isEmpty()) return null
+        val deferred = ArrayList<Deferred<Any?>>()
+        mbvTasks.forEach { deferred.add(scope.async { it() }) }
+        if (mbvTasks.isNotEmpty() && schnellTasks.isNotEmpty()) {
+            //schnell 延迟加入竞速
+            deferred.add(scope.async { kotlinx.coroutines.delay(8_000L); schnellTasks.firstOrNull()?.invoke() })
+        } else {
+            schnellTasks.forEach { deferred.add(scope.async { it() }) }
+        }
         @Suppress("UNCHECKED_CAST")
-        return raceFirst(tasks.map { scope.async { it() } }) { it != null } as? Pair<ByteArray, String>
+        return raceFirst(deferred) { it != null } as? Pair<ByteArray, String>
     }
 
     /** 单个 omni host×model 生图：失败记冷却，成功记 rkey+轮换 */
@@ -1434,27 +2089,45 @@ object PicGenManager {
                 )
             )
             val data = gate.withPermit {
-                withTimeoutOrNull(IMG_TIMEOUT_MS) {
+                //90s < RACE_TIMEOUT 115s: omni 卡死时给同场竞速其它族留 25s 余量
+                //(1.2.85 起 omni 内部有 schnell 8s 延迟兜底, 单任务超时必须小于整场竞速)
+                withTimeoutOrNull(90_000L) {
                     postJsonRequest("$base/v1/images/generations", body, tk)
                 }
             } ?: throw IllegalStateException("超时")
             val item = parseImageResponse(data)
                 ?: throw IllegalStateException("响应无 b64_json 也无 url")
             recordSuccess(rkey)
-            omniFailStreak = 0
+            omniHostFailStreak.remove(hostName)
             omniLastSuccessAt = System.currentTimeMillis()
+            if (model == "mybestvision") mbvAvailableHosts[hostName] = true  //真实成功=上游已挂载, 立即反馈调度
             recordModelTime(hostName, model, System.currentTimeMillis() - t0)
             item.first to "${model}@${hostName}"
         } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException) throw e
-            recordFailure(rkey)
+            //网络型失败(切网/tailscale 重连)不计冷却不记连败: 网关没坏, 恢复后立即可用
+            if (!isNetworkError(e)) recordFailure(rkey)
+            //"model is not found" = 该网关没挂载此模型, 立即标记供调度剔除(不等下一轮探活)
+            if (model == "mybestvision" && e.message?.contains("not found") == true) {
+                mbvAvailableHosts[hostName] = false
+                LogUtils.d(TAG, "omni $hostName 未挂载 mybestvision, 后续调度剔除")
+            }
+            if (isNetworkError(e)) {
+                LogUtils.d(TAG, "omni 网络型失败(不计连败): $hostName $model ${e.message}")
+                return null
+            }
             val cost = System.currentTimeMillis() - t0
             if (cost >= 5_000L) recordModelTime(hostName, model, cost)
-            omniFailStreak++
-            if (omniFailStreak >= OMNI_FAIL_STREAK_MAX) {
-                //连败禁用: models 探活不可靠(503/慢≠生图可用), 以真实生图成败为准
-                omniDisabledUntil = System.currentTimeMillis() + OMNI_DISABLE_MS
-                LogUtils.d(TAG, "omni 连败$omniFailStreak 次, 禁用 ${OMNI_DISABLE_MS / 1000}s, 放行用户 key 渠道")
+            //连败按 host 隔离计数; 单次失败耗时≥90s 记 2 次(慢性死亡的网关要等 3×250s 才禁用, 就绪率掉到 0)
+            val up = if (hostName == "win-local") "win" else hostName
+            val weight = if (System.currentTimeMillis() - t0 >= 90_000L) 2 else 1
+            val streak = (omniHostFailStreak[up] ?: 0) + weight
+            omniHostFailStreak[up] = streak
+            if (streak >= OMNI_FAIL_STREAK_MAX) {
+                //连败禁用: models 探活不可靠(503/慢≠生图可用), 以真实生图成败为准; 计数清零防无限涨
+                omniHostFailStreak[up] = 0
+                omniHostDisabledUntil[up] = System.currentTimeMillis() + OMNI_DISABLE_MS
+                LogUtils.d(TAG, "omni $up 连败$streak 次, 禁用 ${OMNI_DISABLE_MS / 1000}s, 放行用户 key 渠道")
             }
             LogUtils.d(TAG, "omni fail: $hostName $model ${e.message}")
             null
@@ -1466,6 +2139,15 @@ object PicGenManager {
         if (!routeAvailable(rkey)) return null
         val c = combo("local", base, "")
         if (!comboOk(c)) return null
+        //本地慢死保护: 单 GPU 排队会把整场竞速拖到超时(实测 qwen 挂后 519s/594s 超时×N),
+        //本地模型平均耗时>90s 且数据新鲜(5分钟内有样本)时退出竞速;
+        //数据过期(服务可能已恢复)必须允许试探——否则保护挡在记录之前,
+        //死样本(实测 532s×5 持久化)永不消退, qwen 被自己的历史永久禁用
+        val localAvg = modelTimes.entries.firstOrNull { it.key.startsWith("local") }?.let {
+            synchronized(it.value) { if (it.value.isEmpty()) 0L else it.value.sum() / it.value.size }
+        } ?: 0L
+        val localSampleFresh = System.currentTimeMillis() - (modelSampleAt["local|qwen-sdcpp"] ?: 0L) < 5 * 60_000L
+        if (localAvg > 90_000L && localSampleFresh) return null
         val t0 = System.currentTimeMillis()
         return try {
             //OpenAI 兼容格式优先: sdcpp 系服务不认 size/response_format 而用默认超大尺寸导致超时,
@@ -1491,6 +2173,7 @@ object PicGenManager {
             if (item != null) {
                 recordSuccess(rkey)
                 comboSuccess(c)
+                recordModelTime("local", "qwen-sdcpp", System.currentTimeMillis() - t0)
                 return item.first
             }
             //sdapi/v1/txt2img 兜底
@@ -1527,7 +2210,10 @@ object PicGenManager {
             if (e is kotlinx.coroutines.CancellationException) throw e
             recordFailure(rkey)
             comboSlow(c)
-            LogUtils.d(TAG, "local fail: $base ${System.currentTimeMillis() - t0}ms ${e.message}")
+            //本地慢死也计耗时样本(喂慢死保护)
+            val cost = System.currentTimeMillis() - t0
+            if (cost >= 5_000L) recordModelTime("local", "qwen-sdcpp", cost)
+            LogUtils.d(TAG, "local fail: $base ${cost}ms ${e.message}")
             null
         } finally {
             //本地专家通常 30-50s；超过慢阈值视为慢，连 COMBO_SLOW_MAX 次下线
@@ -1588,20 +2274,51 @@ object PicGenManager {
         val request = builder.build()
         rateGate(url)
         semaphoreFor(url).withPermit {
-            okHttpClient.newBuilder()
-                .callTimeout(IMG_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-                .readTimeout(IMG_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-                .build()
-                .newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) throw IllegalStateException("HTTP ${response.code}")
-                    return response.body?.string() ?: throw IllegalStateException("空响应")
+            val doCall: (okhttp3.OkHttpClient) -> okhttp3.Response = { cl ->
+                cl.newBuilder()
+                    .callTimeout(IMG_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                    .readTimeout(IMG_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                    .build()
+                    .newCall(request).execute()
+            }
+            val client = clientFor(url)
+            var response = doCall(client)
+            //404 且响应像 "model is not found": 连接池可能复用了首建时被污染的 TLS 会话
+            //(模拟器实测: 同IP同key同body, app内连续404而PC真OkHttp新进程200; GET /v1/models 却 200)
+            //用全新 client(无连接池, 强制新 TLS 握手)重试一次
+            if (response.code == 404) {
+                val retryBody = runCatching { response.body?.string()?.take(120) }.getOrDefault("")
+                response.close()
+                //安全修复(1.2.99): 日志去掉 body 片段与 key 尾号(OpenAPI/上游错误体够用,
+                //请求体含提示词片段, LogUtils 落盘后外部可读)
+                LogUtils.d(TAG, "404重试(新连接): $url err=$retryBody")
+                val fresh = client.newBuilder()
+                    .connectionPool(okhttp3.ConnectionPool(0, 1, TimeUnit.NANOSECONDS))
+                    .callTimeout(IMG_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                    .readTimeout(IMG_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                    .build()
+                response = doCall(fresh)
+                if (!response.isSuccessful) {
+                    val errBody = try { response.body?.string()?.take(120) } catch (e: Exception) { "" }
+                    LogUtils.d(TAG, "404诊断(重试后): $url err=$errBody")
+                    response.close()
+                    throw IllegalStateException("HTTP 404 $errBody")
                 }
+            }
+            response.use {
+                if (!it.isSuccessful) {
+                    val errBody = try { it.body?.string()?.take(120) } catch (e: Exception) { "" }
+                    LogUtils.d(TAG, "404诊断: $url err=$errBody")
+                    throw IllegalStateException("HTTP ${it.code} $errBody")
+                }
+                return it.body?.string() ?: throw IllegalStateException("空响应")
+            }
         }
     }
 
     private suspend fun fetchBytes(url: String): ByteArray {
         val request = Request.Builder().url(url).build()
-        okHttpClient.newCall(request).execute().use { response ->
+        clientFor(url).newCall(request).execute().use { response ->
             if (!response.isSuccessful) throw IllegalStateException("HTTP ${response.code}")
             return response.body?.bytes() ?: throw IllegalStateException("空响应")
         }
@@ -1781,10 +2498,21 @@ object PicGenManager {
     }
 
     private suspend fun status(key: String, s: String) {
-        withContext(Dispatchers.Main) { onStatus?.invoke(key, s) }
+        withContext(Dispatchers.Main + NonCancellable) { onStatus?.invoke(key, s) }
     }
 
-    fun cachedBitmap(cacheKey: String): Bitmap? = memCache.get(cacheKey)
+    /** UI 取图: 内存优先, 磁盘回退(回填内存)——否则重启后/内存LRU挤出后,
+     * 磁盘明明有图却转圈重新生成(用户实测: 马赛克里能看到图, 窗口却空白) */
+    fun cachedBitmap(cacheKey: String): Bitmap? {
+        memCache.get(cacheKey)?.let { return it }
+        val file = File(cacheDir, "$cacheKey.png")
+        if (!file.exists()) return null
+        return try {
+            decodeFile(file)?.also { memCache.put(cacheKey, it) }
+        } catch (e: Exception) {
+            null
+        }
+    }
 
     /** 生图任务表占用数量（预读放量用） */
     fun isBusy(threshold: Int): Boolean = jobs.size >= threshold

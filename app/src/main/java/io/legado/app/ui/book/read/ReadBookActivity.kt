@@ -247,6 +247,8 @@ class ReadBookActivity : BaseReadBookActivity(),
     private val handler by lazy { buildMainHandler() }
     private val screenOffRunnable by lazy { Runnable { keepScreenOn(false) } }
     private val executor = ReadBook.executor
+    //排版协程在 IO 线程调 onLayoutPageCompleted → throttle leading 边同步执行本 lambda,
+    //UI 操作必须切主线程(否则 CalledFromWrongThreadException: 启动进书闪 exception 窗)
     private val upSeekBarThrottle = throttle(200) {
         runOnUiThread {
             upSeekBarProgress()
@@ -365,6 +367,8 @@ class ReadBookActivity : BaseReadBookActivity(),
             if (AppConfig.syncBookProgressPlus && NetworkUtils.isAvailable() && !justInitData) {
                 ReadBook.syncProgress({ progress -> sureNewProgress(progress) })
             }
+            //生图调度网络切换自适应: 作废代理/探活缓存, 清网络型失败退避, 立即补探活+重排
+            PicGenManager.onNetworkChanged()
         }
     }
 
@@ -726,6 +730,18 @@ class ReadBookActivity : BaseReadBookActivity(),
                 handleKeyPage(PageDirection.NEXT, longPress)
                 return true
             }
+
+            //左右方向键翻页: 外接键盘/遥控器阅读用
+            //KEYCODE_ARROW_LEFT/RIGHT(2778/2779) 为 API34+ 常量, 此处用数值兼容低版本
+            KeyEvent.KEYCODE_DPAD_LEFT, 2778 -> {
+                handleKeyPage(PageDirection.PREV, longPress)
+                return true
+            }
+
+            KeyEvent.KEYCODE_DPAD_RIGHT, 2779 -> {
+                handleKeyPage(PageDirection.NEXT, longPress)
+                return true
+            }
         }
 
         return super.onKeyDown(keyCode, event)
@@ -1069,8 +1085,11 @@ class ReadBookActivity : BaseReadBookActivity(),
         }
         //记录本次翻页间隔（上一次翻页到现在）= 单页阅读耗时，供分辨率决策
         val now = System.currentTimeMillis()
-        if (lastPageChangeAt > 0L) PicGenManager.recordPageRead(now - lastPageChangeAt)
+        val readMs = if (lastPageChangeAt > 0L) now - lastPageChangeAt else 0L
+        if (readMs > 0) PicGenManager.recordPageRead(readMs)
         lastPageChangeAt = now
+        //就绪率结算: 用本次翻页间隔作为上一页的阅读时长
+        PicGenManager.onPageTurned("c${ReadBook.durChapterIndex}@p${ReadBook.durChapterPos}", readMs)
         triggerPicGen()
     }
 
@@ -1090,6 +1109,8 @@ class ReadBookActivity : BaseReadBookActivity(),
      */
     private fun initPicWindow() = binding.run {
         PicGenManager.onImageReady = { key, bitmap, _ ->
+            //就绪率统计: 记录图片出现时刻
+            PicGenManager.onImageShown(key)
             if (key == currentPicKey) {
                 picWindow.setBitmap(bitmap)
                 picWindow.showInfo(PicGenManager.infoFor(key))
@@ -1235,9 +1256,27 @@ class ReadBookActivity : BaseReadBookActivity(),
             currentPicKey = key
             //先显示缓存，无则 loading（loading 保留旧图叠转圈）
             PicGenManager.cachedBitmap(key)?.let {
+                //就绪率统计: 缓存命中即"出现"
+                PicGenManager.onImageShown(key)
                 picWindow.setBitmap(it)
                 picWindow.showInfo(PicGenManager.infoFor(key))
-            } ?: picWindow.showLoading(key)
+            } ?: run {
+                picWindow.showLoading(key)
+                //延迟复查: 图片可能在翻页瞬间刚写入缓存(竞态), onImageReady 回调
+                //可能因协程取消未触发——3 秒后查一次缓存兜底
+                picWindow.postDelayed({
+                    //守卫: 翻页后此闭包捕获的 key 已过期, 不能把旧页图设到新页上
+                    if (key != currentPicKey) return@postDelayed
+                    if (binding.picWindow.hasImage()) return@postDelayed
+                    PicGenManager.cachedBitmap(key)?.let { bmp ->
+                        PicGenManager.onImageShown(key)
+                        picWindow.setBitmap(bmp)
+                        picWindow.showInfo(PicGenManager.infoFor(key))
+                    }
+                }, 3000L)
+            }
+            //左上角就绪率随翻页刷新(最近20页平均)
+            picWindow.showReadyRate(PicGenManager.avgReadyRate())
         }
         PicGenManager.onVisiblePagesChanged(pages)
     }
