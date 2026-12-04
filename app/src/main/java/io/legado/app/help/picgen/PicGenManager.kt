@@ -1602,7 +1602,16 @@ object PicGenManager {
                     LogUtils.d(TAG, "gen fail: ${e.message}")
                     AppLog.putNotSave(detail, e)
                     withContext(Dispatchers.Main + NonCancellable) {
-                        onStatus?.invoke(cacheKey, "失败（点击复制）: ${e.message?.take(40)}")
+                        //预期内的暂态(渠道冷却/无key/超时)显示等待提示而非"失败",
+                        //只有业务型失败(HTTP 4xx/黑图等)才标"失败"——避免打开书满屏 exception 观感
+                        val msg = e.message ?: "未知错误"
+                        val transient = msg.contains("冷却中") || msg.contains("没有启用") ||
+                            msg.contains("无可用渠道") || msg.contains("需先配置") || msg.contains("生图超时")
+                        if (transient) {
+                            onStatus?.invoke(cacheKey, "渠道暂忙，稍后自动重试…")
+                        } else {
+                            onStatus?.invoke(cacheKey, "失败（点击复制）: ${msg.take(40)}")
+                        }
                     }
                 }
             } finally {

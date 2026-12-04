@@ -1114,16 +1114,24 @@ class ReadBookActivity : BaseReadBookActivity(),
      */
     private fun initPicWindow() = binding.run {
         PicGenManager.onImageReady = { key, bitmap, _ ->
-            //就绪率统计: 记录图片出现时刻
-            PicGenManager.onImageShown(key)
-            if (key == currentPicKey) {
-                picWindow.setBitmap(bitmap)
-                picWindow.showInfo(PicGenManager.infoFor(key))
+            try {
+                //就绪率统计: 记录图片出现时刻
+                PicGenManager.onImageShown(key)
+                if (key == currentPicKey) {
+                    picWindow.setBitmap(bitmap)
+                    picWindow.showInfo(PicGenManager.infoFor(key))
+                }
+            } catch (e: Exception) {
+                LogUtils.d("PicGen", "onImageReady: ${e.message}")
             }
         }
         PicGenManager.onStatus = { key, status ->
-            if (key == currentPicKey) {
-                picWindow.showStatus(status)
+            try {
+                if (key == currentPicKey) {
+                    picWindow.showStatus(status)
+                }
+            } catch (e: Exception) {
+                LogUtils.d("PicGen", "onStatus: ${e.message}")
             }
         }
         //点右上角关闭按钮：切窗口后立即同步正文 margin，保证彻底收起
@@ -1225,6 +1233,16 @@ class ReadBookActivity : BaseReadBookActivity(),
      */
     private fun triggerPicGen() = binding.run {
         if (!PicGenConfig.windowShow) return
+        try {
+            triggerPicGenInner()
+        } catch (e: Exception) {
+            //打开书/翻页路径上的任何异常都不冒泡(否则 CrashHandler 会长 toast 整段栈),
+            //只记录, 图片窗口下一轮翻页会自愈重查
+            LogUtils.d("PicGen", "triggerPicGen: ${e.message}")
+        }
+    }
+
+    private fun triggerPicGenInner() = binding.run {
         val pages = ArrayList<Pair<String, String>>()
         try {
             val factory = readView.pageFactory
@@ -1304,9 +1322,11 @@ class ReadBookActivity : BaseReadBookActivity(),
                     setBitmap(bmp)
                     showInfo(PicGenManager.infoFor(key))
                 } else {
-                    //未就绪继续等(生图可能要十几秒)，最长重试 10 次
+                    //未就绪继续等: 生图实测 40-59s(G), 旧上限 10 次×2s=20s 必然超时,
+                    //导致图写进缓存时窗口已停 → 用户翻页后才在拼图里"迟到"看到
+                    //上限提到 45 次×2s=90s, 覆盖最慢渠道; onImageReady 回调会先行上屏
                     picRecheckCount++
-                    if (picRecheckCount < 10) {
+                    if (picRecheckCount < 45) {
                         postDelayed(picRecheckRunnable, 2000L)
                     }
                 }
