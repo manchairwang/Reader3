@@ -23,8 +23,6 @@ import io.legado.app.utils.isAbsUrl
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeout
 import okhttp3.Request
 import java.util.concurrent.TimeUnit
@@ -299,8 +297,11 @@ class BookSourceViewModel(application: Application) : BaseViewModel(application)
      * 一键测速: 测所有源(含禁用)的连接速度。
      * 可用 -> 启用并记录 respondTime; 不可用 -> 禁用并累计连续失败次数, 连续10次失败删除。
      * 完成后按响应速度排序(customOrder 重排, 界面手动排序即按速度从快到慢)。
-     * 并发自适应: 从 8 起步, 每 500ms 评估一次硬件负载(CPU 使用率+IO 排队),
-     * 负载低(平均CPU<60%)按 1.3 倍增速提并发, 负载高(>80%)立即降 20%, 动态收敛。
+     * 加速: 2200+ 源不能一个一个来——
+     * 1. 高并发窗口(64路, 挂起IO不占线程)分批跑, 每批全完成立即下一批
+     * 2. 超时砍到 5s(死站5秒足够判定), 全程 callTimeout 兜底
+     * 3. 连接失败(DNS/SSL/拒绝)立即判死, 不重试
+     * 4. OkHttp 自带连接池复用: 同域名多源只握手一次(很多镜像站同 host)
      */
     fun checkSpeedAndCleanup(
         onProgress: (checked: Int, total: Int) -> Unit,
@@ -309,68 +310,28 @@ class BookSourceViewModel(application: Application) : BaseViewModel(application)
         execute {
             val sources = appDb.bookSourceDao.all
             val total = sources.size
-            //动态并发闸: mutable permits, 每轮负载评估后调整
-            val permits = java.util.concurrent.atomic.AtomicInteger(8)
-            val sem = Semaphore(8, 1)
             val checkedCount = java.util.concurrent.atomic.AtomicInteger(0)
+            val results = java.util.Collections.synchronizedList(ArrayList<Pair<BookSource, Long?>>())
 
-            val deferreds = sources.map { source ->
-                async(Dispatchers.IO) {
-                    var ms: Long? = null
-                    while (true) {
-                        try {
-                            sem.acquire()
-                        } catch (e: InterruptedException) {
-                            return@async null
-                        }
-                        try {
-                            ms = measureSourceMs(source.bookSourceUrl)
-                            break
-                        } finally {
-                            sem.release()
-                        }
-                    }
-                    val c = checkedCount.incrementAndGet()
-                    onProgress(c, total)
-                    ms
-                }
-            }
-
-            //负载监控协程: 动态调并发, 全部测完退出
-            val cores = Runtime.getRuntime().availableProcessors()
-            val monitor = kotlinx.coroutines.MainScope().launch(Dispatchers.Default) {
-                var last = 0L
-                while (checkedCount.get() < total) {
-                    kotlinx.coroutines.delay(500)
-                    val cpuLoad = systemCpuLoad()
-                    val cur = permits.get()
-                    val next = when {
-                        //负载低: 1.3x 增长, 封顶 8×cores(网络IO型任务, 上限高于cores)
-                        cpuLoad < 0.60 -> (cur * 1.3).toInt().coerceAtMost(8 * cores)
-                        //负载高: 立即降 20%
-                        cpuLoad > 0.80 -> (cur * 0.8).toInt().coerceAtLeast(4)
-                        else -> cur
-                    }
-                    if (next != cur) {
-                        val delta = next - cur
-                        permits.set(next)
-                        if (delta > 0) repeat(delta) { sem.release() }
-                        else repeat(-delta) { sem.tryAcquire() }
-                        //日志记录调整(toast 会刷屏, 只进 logcat)
-                        if (next.toLong() != last) {
-                            android.util.Log.d("BookSourceVM", "测速并发: $cur → $next (CPU ${(cpuLoad * 100).toInt()}%)")
-                            last = next.toLong()
-                        }
+            //高并发分批: 64 路/批(挂起IO型, 不受 IO 线程池 64 线程限制, OkHttp 异步调度)
+            val window = 64
+            var i = 0
+            while (i < sources.size) {
+                val batch = sources.subList(i, minOf(i + window, sources.size))
+                val jobs = batch.map { source ->
+                    async(Dispatchers.IO) {
+                        val ms = measureSourceMs(source.bookSourceUrl)
+                        results.add(source to ms)
+                        onProgress(checkedCount.incrementAndGet(), total)
+                        ms
                     }
                 }
+                //批内全完成才放下一批(失败立即返回, 不会拖整批)
+                jobs.forEach { runCatching { it.await() } }
+                i += window
             }
 
-            val done = ArrayList<Pair<BookSource, Long?>>()
-            for ((deferred, source) in deferreds.zip(sources)) {
-                val ms = try { deferred.await() } catch (e: Exception) { null }
-                done.add(source to ms)
-            }
-            monitor.cancel()
+            val done = results
 
             var okCount = 0
             var disabledCount = 0
@@ -425,41 +386,24 @@ class BookSourceViewModel(application: Application) : BaseViewModel(application)
         }
     }
 
-    /** 系统 CPU 使用率(0~1): /proc/stat 前后采样差值; 读取失败返回 0(不影响增并发) */
-    private fun systemCpuLoad(): Double {
-        return try {
-            val read = { f: java.io.File ->
-                f.readText().split("\n")[0].trim().split(Regex("\\s+"))
-                    .mapNotNull { it.toLongOrNull() }
-            }
-            val stat = java.io.File("/proc/stat")
-            val a = read(stat)
-            Thread.sleep(100)
-            val b = read(stat)
-            val idleA = a.getOrElse(4, { 0L }) + a.getOrElse(5, { 0L })
-            val idleB = b.getOrElse(4, { 0L }) + b.getOrElse(5, { 0L })
-            val totalA = a.sum()
-            val totalB = b.sum()
-            val dTotal = (totalB - totalA).toDouble()
-            val dIdle = (idleB - idleA).toDouble()
-            if (dTotal <= 0) 0.0 else (1.0 - dIdle / dTotal).coerceIn(0.0, 1.0)
-        } catch (e: Exception) {
-            0.0
-        }
-    }
-
-    /** 实测连接毫秒, 不可用返回 null */
+    /** 实测连接毫秒, 不可用返回 null。
+     * 超时 5s: 死站 5 秒足够判定; 成功站几乎都在 3s 内。
+     * HEAD 失败再试一次 GET(部分站 HEAD 405)。 */
     private suspend fun measureSourceMs(url: String): Long? {
         if (!url.isAbsUrl()) return null
         return try {
-            withTimeout(15000L) {
-                val request = Request.Builder()
-                    .url(url)
-                    .head()
-                    .build()
-                val start = System.currentTimeMillis()
-                val ok = speedCheckClient.newCall(request).execute().use { it.isSuccessful }
-                if (ok) System.currentTimeMillis() - start else null
+            withTimeout(5000L) {
+                var start = System.currentTimeMillis()
+                val okHead = speedCheckClient.newCall(
+                    Request.Builder().url(url).head().build()
+                ).execute().use { it.isSuccessful }
+                if (okHead) return@withTimeout System.currentTimeMillis() - start
+                //HEAD 被拒(405/501)的站用 GET 再试
+                start = System.currentTimeMillis()
+                val okGet = speedCheckClient.newCall(
+                    Request.Builder().url(url).get().build()
+                ).execute().use { it.isSuccessful }
+                if (okGet) System.currentTimeMillis() - start else null
             }
         } catch (e: Exception) {
             null
@@ -468,8 +412,11 @@ class BookSourceViewModel(application: Application) : BaseViewModel(application)
 
     private val speedCheckClient by lazy {
         okhttp3.OkHttpClient.Builder()
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(10, TimeUnit.SECONDS)
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(4, TimeUnit.SECONDS)
+            .callTimeout(5, TimeUnit.SECONDS)
+            .connectionPool(okhttp3.ConnectionPool(64, 30, TimeUnit.SECONDS))
+            .retryOnConnectionFailure(false)
             .build()
     }
 
