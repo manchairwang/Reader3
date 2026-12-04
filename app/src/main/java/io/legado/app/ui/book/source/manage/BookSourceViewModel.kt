@@ -18,6 +18,15 @@ import io.legado.app.utils.stackTraceStr
 import io.legado.app.utils.toastOnUi
 import io.legado.app.utils.writeToOutputStream
 import splitties.init.appCtx
+import io.legado.app.help.CacheManager
+import io.legado.app.utils.isAbsUrl
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeout
+import okhttp3.Request
+import java.util.concurrent.TimeUnit
 import java.io.File
 
 /**
@@ -283,6 +292,116 @@ class BookSourceViewModel(application: Application) : BaseViewModel(application)
                 appDb.bookSourceDao.update(*sources.toTypedArray())
             }
         }
+    }
+
+    /**
+     * 一键测速: 测所有源(含禁用)的连接速度。
+     * 可用 -> 启用并记录 respondTime; 不可用 -> 禁用并累计连续失败次数, 连续10次失败删除。
+     * 完成后按响应速度排序(customOrder 重排, 界面手动排序即按速度从快到慢)。
+     */
+    fun checkSpeedAndCleanup(
+        onProgress: (checked: Int, total: Int) -> Unit,
+        onResult: (ok: Int, disabled: Int, deleted: Int) -> Unit
+    ) {
+        execute {
+            val sources = appDb.bookSourceDao.all
+            val total = sources.size
+            val sem = Semaphore(8)
+            // Pair<源, 实测毫秒>  null毫秒=不可用
+            val results = sources.map { source ->
+                async(Dispatchers.IO) {
+                    sem.withPermit {
+                        val ms = measureSourceMs(source.bookSourceUrl)
+                        onProgress(sources.count { true }.let { 0 } + 1, total) // 占位, 进度在下方统一计
+                        ms
+                    }
+                } to source
+            }
+            // 等全部完成, 逐个汇报进度
+            val done = ArrayList<Pair<BookSource, Long?>>()
+            var checked = 0
+            for ((deferred, source) in results) {
+                val ms = deferred.await()
+                checked++
+                onProgress(checked, total)
+                done.add(source to ms)
+            }
+            var okCount = 0
+            var disabledCount = 0
+            var deletedCount = 0
+            val toUpdate = arrayListOf<BookSource>()
+            val toDelete = arrayListOf<BookSource>()
+            for ((source, ms) in done) {
+                if (ms != null) {
+                    okCount++
+                    source.enabled = true
+                    source.respondTime = ms
+                    toUpdate.add(source)
+                } else {
+                    val failKey = "sourceFailCount_${source.bookSourceUrl}"
+                    val failCount = (CacheManager.getInt(failKey) ?: 0) + 1
+                    if (failCount >= 10) {
+                        CacheManager.delete(failKey)
+                        toDelete.add(source)
+                        deletedCount++
+                    } else {
+                        CacheManager.put(failKey, failCount)
+                        disabledCount++
+                        source.enabled = false
+                        toUpdate.add(source)
+                    }
+                }
+            }
+            if (toUpdate.isNotEmpty()) {
+                appDb.bookSourceDao.update(*toUpdate.toTypedArray())
+            }
+            if (toDelete.isNotEmpty()) {
+                toDelete.forEach { appDb.bookSourceDao.delete(it.bookSourceUrl) }
+            }
+            // 重排 customOrder: 可用在前按响应时间升序(快→慢), 不可用在后
+            val enabledSorted = toUpdate.filter { it.enabled }.sortedBy { it.respondTime }
+            val disabledList = toUpdate.filter { !it.enabled }
+            val base = appDb.bookSourceDao.minOrder
+            val orders = (enabledSorted + disabledList).mapIndexed { index, bs ->
+                BookSourcePart(
+                    bookSourceUrl = bs.bookSourceUrl,
+                    bookSourceName = bs.bookSourceName,
+                    bookSourceGroup = bs.bookSourceGroup,
+                    customOrder = base + index,
+                    enabled = bs.enabled,
+                    respondTime = bs.respondTime
+                )
+            }
+            appDb.bookSourceDao.upOrder(orders)
+            Triple(okCount, disabledCount, deletedCount)
+        }.onSuccess { (ok, disabled, deleted) ->
+            onResult(ok, disabled, deleted)
+        }
+    }
+
+    /** 实测连接毫秒, 不可用返回 null */
+    private suspend fun measureSourceMs(url: String): Long? {
+        if (!url.isAbsUrl()) return null
+        return try {
+            withTimeout(15000L) {
+                val request = Request.Builder()
+                    .url(url)
+                    .head()
+                    .build()
+                val start = System.currentTimeMillis()
+                val ok = speedCheckClient.newCall(request).execute().use { it.isSuccessful }
+                if (ok) System.currentTimeMillis() - start else null
+            }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private val speedCheckClient by lazy {
+        okhttp3.OkHttpClient.Builder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .build()
     }
 
 }

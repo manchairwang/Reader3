@@ -196,6 +196,9 @@
     <string name="import_book_source">导入书源</string>
     <string name="import_local">本地导入</string>
     <string name="import_on_line">网络导入</string>
+    <string name="check_speed_and_cleanup">一键测速并清理</string>
+    <string name="check_speed_running">测速中 %1$d/%2$d…</string>
+    <string name="check_speed_done">完成：可用 %1$d，禁用 %2$d，删除 %3$d</string>
     <string name="replace_rule_title">替换净化</string>
     <string name="replace_rule_edit">替换规则编辑</string>
     <string name="replace_rule">替换规则</string>
