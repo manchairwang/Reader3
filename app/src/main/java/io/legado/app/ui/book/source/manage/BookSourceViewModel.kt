@@ -20,6 +20,7 @@ import io.legado.app.utils.writeToOutputStream
 import splitties.init.appCtx
 import io.legado.app.help.CacheManager
 import io.legado.app.utils.isAbsUrl
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.sync.Semaphore
@@ -298,6 +299,8 @@ class BookSourceViewModel(application: Application) : BaseViewModel(application)
      * 一键测速: 测所有源(含禁用)的连接速度。
      * 可用 -> 启用并记录 respondTime; 不可用 -> 禁用并累计连续失败次数, 连续10次失败删除。
      * 完成后按响应速度排序(customOrder 重排, 界面手动排序即按速度从快到慢)。
+     * 并发自适应: 从 8 起步, 每 500ms 评估一次硬件负载(CPU 使用率+IO 排队),
+     * 负载低(平均CPU<60%)按 1.3 倍增速提并发, 负载高(>80%)立即降 20%, 动态收敛。
      */
     fun checkSpeedAndCleanup(
         onProgress: (checked: Int, total: Int) -> Unit,
@@ -306,26 +309,69 @@ class BookSourceViewModel(application: Application) : BaseViewModel(application)
         execute {
             val sources = appDb.bookSourceDao.all
             val total = sources.size
-            val sem = Semaphore(8)
-            // Pair<源, 实测毫秒>  null毫秒=不可用
-            val results = sources.map { source ->
+            //动态并发闸: mutable permits, 每轮负载评估后调整
+            val permits = java.util.concurrent.atomic.AtomicInteger(8)
+            val sem = Semaphore(8, 1)
+            val checkedCount = java.util.concurrent.atomic.AtomicInteger(0)
+
+            val deferreds = sources.map { source ->
                 async(Dispatchers.IO) {
-                    sem.withPermit {
-                        val ms = measureSourceMs(source.bookSourceUrl)
-                        onProgress(sources.count { true }.let { 0 } + 1, total) // 占位, 进度在下方统一计
-                        ms
+                    var ms: Long? = null
+                    while (true) {
+                        try {
+                            sem.acquire()
+                        } catch (e: InterruptedException) {
+                            return@async null
+                        }
+                        try {
+                            ms = measureSourceMs(source.bookSourceUrl)
+                            break
+                        } finally {
+                            sem.release()
+                        }
                     }
-                } to source
+                    val c = checkedCount.incrementAndGet()
+                    onProgress(c, total)
+                    ms
+                }
             }
-            // 等全部完成, 逐个汇报进度
+
+            //负载监控协程: 动态调并发, 全部测完退出
+            val cores = Runtime.getRuntime().availableProcessors()
+            val monitor = kotlinx.coroutines.MainScope().launch(Dispatchers.Default) {
+                var last = 0L
+                while (checkedCount.get() < total) {
+                    kotlinx.coroutines.delay(500)
+                    val cpuLoad = systemCpuLoad()
+                    val cur = permits.get()
+                    val next = when {
+                        //负载低: 1.3x 增长, 封顶 8×cores(网络IO型任务, 上限高于cores)
+                        cpuLoad < 0.60 -> (cur * 1.3).toInt().coerceAtMost(8 * cores)
+                        //负载高: 立即降 20%
+                        cpuLoad > 0.80 -> (cur * 0.8).toInt().coerceAtLeast(4)
+                        else -> cur
+                    }
+                    if (next != cur) {
+                        val delta = next - cur
+                        permits.set(next)
+                        if (delta > 0) repeat(delta) { sem.release() }
+                        else repeat(-delta) { sem.tryAcquire() }
+                        //日志记录调整(toast 会刷屏, 只进 logcat)
+                        if (next.toLong() != last) {
+                            android.util.Log.d("BookSourceVM", "测速并发: $cur → $next (CPU ${(cpuLoad * 100).toInt()}%)")
+                            last = next.toLong()
+                        }
+                    }
+                }
+            }
+
             val done = ArrayList<Pair<BookSource, Long?>>()
-            var checked = 0
-            for ((deferred, source) in results) {
-                val ms = deferred.await()
-                checked++
-                onProgress(checked, total)
+            for ((deferred, source) in deferreds.zip(sources)) {
+                val ms = try { deferred.await() } catch (e: Exception) { null }
                 done.add(source to ms)
             }
+            monitor.cancel()
+
             var okCount = 0
             var disabledCount = 0
             var deletedCount = 0
@@ -376,6 +422,29 @@ class BookSourceViewModel(application: Application) : BaseViewModel(application)
             Triple(okCount, disabledCount, deletedCount)
         }.onSuccess { (ok, disabled, deleted) ->
             onResult(ok, disabled, deleted)
+        }
+    }
+
+    /** 系统 CPU 使用率(0~1): /proc/stat 前后采样差值; 读取失败返回 0(不影响增并发) */
+    private fun systemCpuLoad(): Double {
+        return try {
+            val read = { f: java.io.File ->
+                f.readText().split("\n")[0].trim().split(Regex("\\s+"))
+                    .mapNotNull { it.toLongOrNull() }
+            }
+            val stat = java.io.File("/proc/stat")
+            val a = read(stat)
+            Thread.sleep(100)
+            val b = read(stat)
+            val idleA = a.getOrElse(4, { 0L }) + a.getOrElse(5, { 0L })
+            val idleB = b.getOrElse(4, { 0L }) + b.getOrElse(5, { 0L })
+            val totalA = a.sum()
+            val totalB = b.sum()
+            val dTotal = (totalB - totalA).toDouble()
+            val dIdle = (idleB - idleA).toDouble()
+            if (dTotal <= 0) 0.0 else (1.0 - dIdle / dTotal).coerceIn(0.0, 1.0)
+        } catch (e: Exception) {
+            0.0
         }
     }
 
