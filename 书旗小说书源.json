@@ -33,7 +33,7 @@
    "isVip": "$.payStatus"
   },
   "ruleContent": {
-   "content": "@js:var s=String(result);var i=s.indexOf('{');if(i>=0)s=s.substring(i);var j=JSON.parse(s);var c=String(j.ChapterContent||'');var o='';for(var k=0;k<c.length;k++){var a=c.charCodeAt(k);if(a>=65&&a<=90)o+=String.fromCharCode((a-65+13)%26+65);else if(a>=97&&a<=122)o+=String.fromCharCode((a-97+13)%26+97);else o+=c.charAt(k);}String(java.base64Decode(o,'utf-8')).split('<br/>').join('\n')"
+   "content": "@js:var s=String(result);var i=s.indexOf('{');if(i>=0)s=s.substring(i);var j=JSON.parse(s);var c=String(j.ChapterContent||'');var o='';for(var k=0;k<c.length;k++){var a=c.charCodeAt(k);if(a>=65&&a<=90)o+=String.fromCharCode((a-65+13)%26+65);else if(a>=97&&a<=122)o+=String.fromCharCode((a-97+13)%26+97);else o+=c.charAt(k);}String(java.base64Decode(o,'utf-8')).split('<br/>').join(String.fromCharCode(10))"
   }
  }
 ]
