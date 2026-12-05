@@ -306,6 +306,26 @@ object PicGenManager {
         }
     }
 
+    /** 探测地址网络可达性：收到任何 HTTP 响应(含 401/403/404/5xx)都算可达，连接失败/超时不 */
+    private suspend fun probeReachable(url: String): Boolean {
+        return try {
+            withTimeoutOrNull(8_000L) {
+                clientFor(url).newCall(Request.Builder().url(url).build()).execute().use { true }
+            } ?: false
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    /** tailscale 网络检测: 任一 tailscale 专属地址可达(排除 localhost, 即 win/cat 的 ts 域名/IP) */
+    private suspend fun probeTailscale(): Boolean {
+        for (host in PicGenChannels.OMNI_HOSTS) {
+            if (host.name == "win-local") continue
+            if (probeReachable("${host.base}/v1/models")) return true
+        }
+        return false
+    }
+
     /** 探活并检查 models 列表里是否包含指定模型(如 mybestvision) */
     private suspend fun probeModelsContains(url: String, token: String, modelId: String): Boolean {
         return try {
@@ -786,6 +806,39 @@ object PicGenManager {
             if (e is kotlinx.coroutines.CancellationException) throw e
             "$siteKey: ✗ ${e.message ?: e.javaClass.simpleName}"
         }
+    }
+
+    /**
+     * 「检 测」追加段: 先测 tailscale, 通了再测 win/cat 网关、omni 生图模型与本地生图模型,
+     * 并回填调度列表(channelOmniWin/Cat、channelPony/Qwen)。tailscale 不通返回 null, UI 不显示本段。
+     */
+    suspend fun testLocalChannels(): String? {
+        if (!probeTailscale()) {
+            LogUtils.d(TAG, "tailscale 不可达, 检测窗口不显示内网段")
+            return null
+        }
+        probeOmniHosts()
+        val sb = StringBuilder()
+        sb.append("\n— tailscale 内网 —\n")
+        sb.append("tailscale: ✓ 可达\n")
+        for (name in listOf("win", "cat")) {
+            val reachable = if (name == "cat") PicGenConfig.channelOmniCat else PicGenConfig.channelOmniWin
+            sb.append("$name 网关: ")
+            if (!reachable) {
+                sb.append("✗ 未连接\n")
+                continue
+            }
+            val host = PicGenChannels.OMNI_HOSTS.firstOrNull { it.name == name && it.base.contains("100.") }
+                ?: PicGenChannels.OMNI_HOSTS.firstOrNull { it.name == name }
+            val mbv = mbvAvailableHosts[name] != false
+            val schnell = host?.let { probeModelsContains("${it.base}/v1/models", it.token, "flux.1-schnell") } == true
+            sb.append("✓ mybestvision=${if (mbv) "✓" else "✗"} schnell=${if (schnell) "✓" else "✗"}\n")
+        }
+        sb.append("本地生图 pony: ")
+        sb.append(if (ponyActiveBase != null) "✓ $ponyActiveBase" else "✗")
+        sb.append("\n本地生图 qwen: ")
+        sb.append(if (qwenActiveBase != null) "✓ $qwenActiveBase" else "✗")
+        return sb.toString()
     }
 
     /** 结果回调：cacheKey -> bitmap */
@@ -1602,7 +1655,16 @@ object PicGenManager {
                     LogUtils.d(TAG, "gen fail: ${e.message}")
                     AppLog.putNotSave(detail, e)
                     withContext(Dispatchers.Main + NonCancellable) {
-                        onStatus?.invoke(cacheKey, "失败（点击复制）: ${e.message?.take(40)}")
+                        //预期内的暂态(渠道冷却/无key/超时)显示等待提示而非"失败",
+                        //只有业务型失败(HTTP 4xx/黑图等)才标"失败"——避免打开书满屏 exception 观感
+                        val msg = e.message ?: "未知错误"
+                        val transient = msg.contains("冷却中") || msg.contains("没有启用") ||
+                            msg.contains("无可用渠道") || msg.contains("需先配置") || msg.contains("生图超时")
+                        if (transient) {
+                            onStatus?.invoke(cacheKey, "渠道暂忙，稍后自动重试…")
+                        } else {
+                            onStatus?.invoke(cacheKey, "失败（点击复制）: ${msg.take(40)}")
+                        }
                     }
                 }
             } finally {
@@ -2507,11 +2569,20 @@ object PicGenManager {
         memCache.get(cacheKey)?.let { return it }
         val file = File(cacheDir, "$cacheKey.png")
         if (!file.exists()) return null
-        return try {
-            decodeFile(file)?.also { memCache.put(cacheKey, it) }
+        val bmp = try {
+            decodeFile(file)
         } catch (e: Exception) {
             null
         }
+        if (bmp != null) {
+            memCache.put(cacheKey, bmp)
+            return bmp
+        }
+        //解码失败=损坏文件: isReady 只查 exists, 会永远跳过重生成→窗口永久空白。
+        //删掉它, 下一轮 prefetchPass 视为未就绪重新生成
+        try { file.delete() } catch (e: Exception) { /* 删不掉无妨 */ }
+        LogUtils.d(TAG, "缓存图损坏已删: $cacheKey")
+        return null
     }
 
     /** 生图任务表占用数量（预读放量用） */

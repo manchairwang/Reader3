@@ -181,6 +181,7 @@ class BookSourceActivity : VMBaseActivity<ActivityBookSourceBinding, BookSourceV
             }
 
             R.id.menu_import_onLine -> showImportDialog()
+            R.id.menu_check_speed -> checkSpeedAndCleanup()
 
             R.id.menu_sort_desc -> {
                 sortAscending = !sortAscending
@@ -611,6 +612,32 @@ class BookSourceActivity : VMBaseActivity<ActivityBookSourceBinding, BookSourceV
                 }
             }
             cancelButton()
+        }
+    }
+
+    private var speedCheckJob: Job? = null
+    private fun checkSpeedAndCleanup() {
+        if (speedCheckJob?.isActive == true) return
+        val snackbar = Snackbar.make(
+            binding.recyclerView,
+            getString(R.string.check_speed_running, 0, 0),
+            Snackbar.LENGTH_INDEFINITE
+        )
+        speedCheckJob = lifecycleScope.launch {
+            snackbar.show()
+            viewModel.checkSpeedAndCleanup(
+                onProgress = { checked, total ->
+                    snackbar.setText(getString(R.string.check_speed_running, checked, total))
+                },
+                onResult = { ok, disabled, deleted ->
+                    snackbar.dismiss()
+                    toastOnUi(getString(R.string.check_speed_done, ok, disabled, deleted))
+                    //测速完切响应速度排序并刷新
+                    sort = BookSourceSort.Default
+                    sortAscending = true
+                    upBookSource(searchView.query?.toString())
+                }
+            )
         }
     }
 

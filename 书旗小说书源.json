@@ -1,0 +1,39 @@
+[
+ {
+  "bookSourceName": "书旗小说",
+  "bookSourceUrl": "https://t.shuqi.com",
+  "bookSourceType": 0,
+  "bookSourceGroup": "Reader3Pic",
+  "bookSourceComment": "书旗H5(t.shuqi.com)。搜索=read.xiaoshuo1-sm.com is_search,sign=md5(timestamp)。目录=content.shuqireader.com/openapi/book/chapterlist,sign=md5(bookId+timestamp+skey=user_id+37e81a9d8f02596e1b895d07c171d5c9)。正文=目录返回的 freeContUrlPrefix+contUrlSuffix,rot13+base64解码,自动转段落。\n\n【限制】书旗为阿里正版书源: 付费书(如《剑来》8848186)约88%章节锁VIP, 游客仅试读100字, 无法绕过; 每本书前20章及免费书可完整阅读。锁章需书旗APP登录账号购买/会员。",
+  "enabled": true,
+  "enabledExplore": false,
+  "header": "User-Agent: Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36\nReferer: https://t.shuqi.com/",
+  "searchUrl": "@js:var ts=Math.floor(Date.now()/1000);var sign=String(java.md5Encode(String(ts)));'https://read.xiaoshuo1-sm.com/novel/i.php?do=is_search&q='+encodeURIComponent(key)+'&p={{page}}&platform=3&filterMigu=1&userId=8000000&user_id=8000000&timestamp='+ts+'&sign='+sign",
+  "ruleSearch": {
+   "bookList": "@js:var j=JSON.parse(result);var l=[];if(j.aladdin&&j.aladdin.bid)l.push(JSON.stringify(j.aladdin));if(j.data){for(var i=0;i<j.data.length;i++)l.push(JSON.stringify(j.data[i]));}l",
+   "name": "$.title",
+   "author": "$.author",
+   "intro": "$.desc",
+   "kind": "{{$.category}} {{$.tags}}",
+   "coverUrl": "$.cover",
+   "bookUrl": "https://t.shuqi.com/book/{{$.bid}}"
+  },
+  "ruleBookInfo": {
+   "name": "",
+   "author": "",
+   "intro": "",
+   "coverUrl": "",
+   "lastChapter": "",
+   "tocUrl": "@js:var m=String(book.bookUrl).match(/book\\/(\\d+)/);var bid=m?m[1]:'0';var ts=Math.floor(Date.now()/1000);var sign=String(java.md5Encode(bid+ts+'800000037e81a9d8f02596e1b895d07c171d5c9'));'https://content.shuqireader.com/openapi/book/chapterlist?bookId='+bid+'&user_id=8000000&platform=3&timestamp='+ts+'&sign='+sign"
+  },
+  "ruleToc": {
+   "chapterList": "$.data.chapterList[*].volumeList[*]",
+   "chapterName": "$.chapterName",
+   "chapterUrl": "@js:var s=String(result.contUrlSuffix||result.shortContUrlSuffix||'');'https://c-100.11222.cn/openapi/chapter/contentfree/'+s",
+   "isVip": "$.payStatus"
+  },
+  "ruleContent": {
+   "content": "@js:var s=String(result);var i=s.indexOf('{');if(i>=0)s=s.substring(i);var j=JSON.parse(s);var c=String(j.ChapterContent||'');var o='';for(var k=0;k<c.length;k++){var a=c.charCodeAt(k);if(a>=65&&a<=90)o+=String.fromCharCode((a-65+13)%26+65);else if(a>=97&&a<=122)o+=String.fromCharCode((a-97+13)%26+97);else o+=c.charAt(k);}String(java.base64Decode(o,'utf-8')).split('<br/>').join(String.fromCharCode(10))"
+  }
+ }
+]

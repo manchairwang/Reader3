@@ -197,6 +197,9 @@
     <string name="import_book_source">Import book sources</string>
     <string name="import_local">Import local</string>
     <string name="import_on_line">Import online</string>
+    <string name="check_speed_and_cleanup">Check speed &amp; cleanup</string>
+    <string name="check_speed_running">Checking %1$d/%2$d…</string>
+    <string name="check_speed_done">Done: %1$d ok, %2$d disabled, %3$d deleted</string>
     <string name="replace_rule_title">Replacement</string>
     <string name="replace_rule_edit">Edit replacement rule</string>
     <string name="replace_rule">Pattern</string>
