@@ -1224,7 +1224,6 @@ class ReadBookActivity : BaseReadBookActivity(),
     private var currentPicKey: String? = null
     //当前页图片兜底复查: 防止 onImageReady 回调竞态错过(见 showPicForKey)
     private var picRecheckRunnable: Runnable? = null
-    private var picRecheckCount = 0
 
     /**
      * 翻页/加载后触发：当前页 + 全书预读页送入生图管理器。
@@ -1322,16 +1321,12 @@ class ReadBookActivity : BaseReadBookActivity(),
                     setBitmap(bmp)
                     showInfo(PicGenManager.infoFor(key))
                 } else {
-                    //未就绪继续等: 生图实测 40-59s(G), 旧上限 10 次×2s=20s 必然超时,
-                    //导致图写进缓存时窗口已停 → 用户翻页后才在拼图里"迟到"看到
-                    //上限提到 45 次×2s=90s, 覆盖最慢渠道; onImageReady 回调会先行上屏
-                    picRecheckCount++
-                    if (picRecheckCount < 45) {
-                        postDelayed(picRecheckRunnable, 2000L)
-                    }
+                    //未就绪继续等: 复查不再设次数上限(原 45×2s=90s 停, 但生图竞速超时
+                    //115s、失败退避最长 5min, 停后落缓存的图再也上不了屏)。守卫保证停:
+                    //翻页即退(key 过期), 有图即退。用户停在本页, 图最终必上屏
+                    postDelayed(picRecheckRunnable, 2000L)
                 }
             }
-            picRecheckCount = 0
             postDelayed(picRecheckRunnable, 3000L)
         }
     }

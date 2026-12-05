@@ -98,8 +98,6 @@ class AgnesKeysDialog : BaseDialogFragment(R.layout.dialog_agnes_keys) {
         firstKey(etText(R.id.et_nim_keys))?.let { targets.add("nim" to it) }
         if (targets.isEmpty()) {
             appendResult("没有可检测的 key")
-            tvBtn.text = getString(R.string.keys_test)
-            return
         }
         var pending = targets.size
         targets.forEach { (siteKey, tk) ->
@@ -111,6 +109,23 @@ class AgnesKeysDialog : BaseDialogFragment(R.layout.dialog_agnes_keys) {
                     if (pending <= 0) {
                         tvBtn.text = getString(R.string.keys_test)
                     }
+                }
+            }
+        }
+        //追加 tailscale 内网段: tailscale 通才显示 win/cat/本地生图, 不通整段不显示
+        pending++
+        viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
+            val line = try {
+                PicGenManager.testLocalChannels()
+            } catch (t: Throwable) {
+                android.util.Log.d("AgnesKeys", "testLocalChannels: ${t.message}")
+                null
+            }
+            withContext(Dispatchers.Main) {
+                if (line != null) appendResult(line)
+                pending--
+                if (pending <= 0) {
+                    tvBtn.text = getString(R.string.keys_test)
                 }
             }
         }
