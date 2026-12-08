@@ -20,7 +20,15 @@ object DatabaseMigrations {
             migration_31_32, migration_32_33, migration_33_34, migration_34_35,
             migration_35_36, migration_36_37, migration_37_38, migration_38_39,
             migration_39_40, migration_40_41, migration_41_42, migration_42_43,
+            migration_75_76,
         )
+    }
+
+    /** 栏目实测排序维度随书源存下来, 导出导入不再丢 */
+    private val migration_75_76 = object : Migration(75, 76) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL("ALTER TABLE book_sources ADD COLUMN exploreKindChars TEXT")
+        }
     }
 
     private val migration_10_11 = object : Migration(10, 11) {

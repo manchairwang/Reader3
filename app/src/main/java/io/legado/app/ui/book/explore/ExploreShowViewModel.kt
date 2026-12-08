@@ -27,7 +27,7 @@ class ExploreShowViewModel(application: Application) : BaseViewModel(application
     val upAdapterLiveData = MutableLiveData<String>()
     val booksData = MutableLiveData<List<SearchBook>>()
     val errorLiveData = MutableLiveData<String>()
-    private var bookSource: BookSource? = null
+    var bookSource: BookSource? = null
     private var exploreUrl: String? = null
     private var page = 1
     private var books = linkedSetOf<SearchBook>()

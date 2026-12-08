@@ -1,0 +1,22 @@
+#!/bin/bash
+# $1=tool $2=args-json ; 自带会话初始化(会话会过期)
+K=sk-4a9487328faacff4-d5e5f6-932e7e52
+BASE=http://win:20128/api/mcp/stream
+init() {
+  curl -s -D "$1" -o /dev/null -m 20 -X POST $BASE \
+    -H "Authorization: Bearer $K" -H "Content-Type: application/json" \
+    -H "Accept: application/json, text/event-stream" \
+    -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"zcode","version":"1.0"}}}'
+  grep -i "mcp-session-id" "$1" | tr -d '\r' | awk '{print $2}'
+}
+H=/tmp/h.$$; SID=$(init $H); rm -f $H
+call() {
+  curl -s -m 180 -X POST $BASE -H "Authorization: Bearer $K" \
+    -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" \
+    -H "Mcp-Session-Id: $1" \
+    -d "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"$2\",\"arguments\":$3}}" \
+    | sed -n 's/^data: //p'
+}
+out=$(call "$SID" "$1" "$2")
+if [ -z "$out" ]; then SID=$(init /tmp/h2.$$); rm -f /tmp/h2.$$; out=$(call "$SID" "$1" "$2"); fi
+echo "$out"

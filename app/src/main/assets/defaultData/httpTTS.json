@@ -26,5 +26,53 @@
       }
     ],
     "loginCheckJs": "var response = result;\nif (response.headers().get(\"Content-Type\") != \"audio/mpeg\") {\n    var body = JSON.parse(response.body().string())\n    if (body.status == 40000001) {\n        source.login()\n        java.getHeaderMap().putAll(source.getHeaderMap(true))\n        response = java.getResponse()\n    } else {\n        throw body.message\n    }\n}\nresponse"
+  },
+  {
+    "id": -205,
+    "name": "Kokoro·局域网·晓蓓(女)",
+    "url": "http://192.168.1.27:8765/tts?text={{java.encodeURI(speakText)}}&speakSpeed={{String(speakSpeed)}}&voice=zf_001",
+    "contentType": "audio/wav"
+  },
+  {
+    "id": -204,
+    "name": "Kokoro·局域网·清晨女声",
+    "url": "http://192.168.1.27:8765/tts?text={{java.encodeURI(speakText)}}&speakSpeed={{String(speakSpeed)}}&voice=zf_047",
+    "contentType": "audio/wav"
+  },
+  {
+    "id": -203,
+    "name": "Kokoro·局域网·云舒(男)",
+    "url": "http://192.168.1.27:8765/tts?text={{java.encodeURI(speakText)}}&speakSpeed={{String(speakSpeed)}}&voice=zm_009",
+    "contentType": "audio/wav"
+  },
+  {
+    "id": -202,
+    "name": "Kokoro·局域网·沉稳男声",
+    "url": "http://192.168.1.27:8765/tts?text={{java.encodeURI(speakText)}}&speakSpeed={{String(speakSpeed)}}&voice=zm_031",
+    "contentType": "audio/wav"
+  },
+  {
+    "id": -201,
+    "name": "Kokoro·Tailscale·晓蓓(女)",
+    "url": "http://100.117.227.114:8765/tts?text={{java.encodeURI(speakText)}}&speakSpeed={{String(speakSpeed)}}&voice=zf_001",
+    "contentType": "audio/wav"
+  },
+  {
+    "id": -200,
+    "name": "Kokoro·Tailscale·清晨女声",
+    "url": "http://100.117.227.114:8765/tts?text={{java.encodeURI(speakText)}}&speakSpeed={{String(speakSpeed)}}&voice=zf_047",
+    "contentType": "audio/wav"
+  },
+  {
+    "id": -199,
+    "name": "Kokoro·Tailscale·云舒(男)",
+    "url": "http://100.117.227.114:8765/tts?text={{java.encodeURI(speakText)}}&speakSpeed={{String(speakSpeed)}}&voice=zm_009",
+    "contentType": "audio/wav"
+  },
+  {
+    "id": -198,
+    "name": "Kokoro·Tailscale·沉稳男声",
+    "url": "http://100.117.227.114:8765/tts?text={{java.encodeURI(speakText)}}&speakSpeed={{String(speakSpeed)}}&voice=zm_031",
+    "contentType": "audio/wav"
   }
 ]

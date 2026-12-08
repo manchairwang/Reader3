@@ -1,0 +1,1 @@
+{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "omniroute_web_search", "arguments": {"query": "神的模仿犯 青衫取醉 小说", "max_results": 3, "provider": "tavily-search"}}}

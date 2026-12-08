@@ -263,6 +263,11 @@ class PicWindowView @JvmOverloads constructor(
 
     private fun refreshMosaic() {
         val key = mosaicKey ?: return
+        //窗口不可见时跳过重建(拼图只是加载底图, 图都显示了再算一遍纯浪费电)
+        if (ivPic.visibility == VISIBLE || ivMosaic.visibility != VISIBLE) {
+            mosaicHandler.removeCallbacks(mosaicRunnable)
+            return
+        }
         //生成拼图较耗时，放 IO 再回主线程
         io.legado.app.help.picgen.PicGenManager.mosaicScope().launch {
             val bmp = io.legado.app.help.picgen.PicGenManager.buildMosaic(key, mosaicOffset)

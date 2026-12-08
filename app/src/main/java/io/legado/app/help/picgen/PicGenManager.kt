@@ -10,12 +10,14 @@ import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import io.legado.app.help.book.BookHelp
 import io.legado.app.data.appDb
+import io.legado.app.data.entities.Book
 import io.legado.app.help.http.okHttpClient
 import io.legado.app.help.http.postJson
 import io.legado.app.constant.AppLog
 import io.legado.app.model.ReadBook
 import io.legado.app.utils.LogUtils
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -54,8 +56,13 @@ object PicGenManager {
     private const val COOLDOWN_SEC = 45L          //连续失败冷却
     private const val MAX_FAIL = 2                //连续失败次数阈值
     private const val MAX_CONCURRENT = 5         //并发任务上限(基线, 进化旋钮可调 1..5)
-    private const val AGNES_WAVE = 2             //agnes 一波并发请求数(与服务器并发闸一致)
+    private const val AGNES_WAVE = 2             //agnes 一波并发请求数; 限流闸 8 次/分/站, wave 越大吞吐越低, 3 只在单 key 可疑时有用
     private const val PROMPT_MAX = 3000         //生图提示词上限（含当前页全文，远超旧 900）
+    //提示词 LLM 等待上限: chat 全渠道故障时 raceFirst 会等到每个任务自己超时(实测 60s/页),
+    //生图请求被提示词拖住 —— 读一页 10s, 等提示词就 60s, 图永远不可能就绪
+    private const val CHAT_WAIT_MS = 8_000L
+    private const val CHAT_DOWN_MS = 120_000L    //chat 全渠道失败后的熔断期, 期间直接用正则提示词
+    private const val AGNES_HEDGE_DELAY_MS = 6_000L //网关可用时 agnes 延迟入场(网关先跑, 慢则 agnes 接手)
 
     //竞速整场上限: 固定 115s 在快网络(G≈6s)下让坏任务烧满全场拖慢补图。
     //自适应: G 有样本时取 min(115s, G×6+20s)——6 张图的排队余量; 慢网络仍给长尾(实测 105s)
@@ -72,7 +79,12 @@ object PicGenManager {
     @Volatile
     private var dynamicSizePx = BASE_SIZE
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    //后台协程里任何漏网异常若没人接, 会走默认未捕获处理器直接崩进程。
+    //生图是后台副业, 单次异常没有理由拖垮阅读: 兜住并记日志
+    private val scope = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO +
+            CoroutineExceptionHandler { _, e -> AppLog.put("PicGen 后台协程异常", e) }
+    )
 
     /** 供 UI 层(PicWindowView)启动拼图生成协程 */
     fun mosaicScope(): CoroutineScope = scope
@@ -99,11 +111,14 @@ object PicGenManager {
                     (PicGenConfig.channelQwen || PicGenConfig.channelPony || PicGenConfig.channelOmniCat)
                 //分段 sleep: 网络切换(lastNetworkChangedAt 更新)时立即醒来补探活,
                 //不等 2min 慢扫——切网后 2min 内就绪率掉零是实测痛点
-                val target = if (healthy) 120_000L else 30_000L
+                //窗口关闭时拉长到 60s 步进: 没有探测任务还 2s 一醒纯耗电
+                val target = if (!PicGenConfig.windowShow) 60_000L
+                else if (healthy) 120_000L else 30_000L
+                val step = if (PicGenConfig.windowShow) 2_000L else 60_000L
                 var waited = 0L
                 while (waited < target) {
-                    kotlinx.coroutines.delay(2_000L)
-                    waited += 2_000L
+                    kotlinx.coroutines.delay(step)
+                    waited += step
                     if (networkFresh()) break
                 }
             }
@@ -124,6 +139,8 @@ object PicGenManager {
             }
         }
     }
+
+    /** 组合恢复循环: 窗口关闭时同样不需要恢复探测, 睡长步进省电 */
 
     /**
      * 图片窗口关闭时调用：取消全部生图任务与拼图轮换，停掉一切文生图相关的后台活动。
@@ -334,7 +351,8 @@ object PicGenManager {
                 builder.header("Authorization", "Bearer $token")
                 clientFor(url).newCall(builder.build()).execute().use { resp ->
                     if (resp.code !in 200..299) return@use false
-                    val body = resp.body?.string() ?: return@use false
+                    //只取前 512KB: models 列表异常大时 string() 会把整包读进内存, 实测 OOM 崩进程
+                    val body = resp.peekBody(512L * 1024).string()
                     body.contains(modelId, ignoreCase = true)
                 }
             } ?: false
@@ -415,9 +433,12 @@ object PicGenManager {
 
     //缓存
     private val cacheDir by lazy { File(appCtx.cacheDir, "picgen").apply { mkdirs() } }
-    //12→24: 预取视界+容量填充轻松超过 12 张, 当前页位图被挤出后窗口回退读盘(慢且闪)
-    private val memCache = object : LruCache<String, Bitmap>(24) {
-        override fun sizeOf(key: String, value: Bitmap): Int = 1
+    //按字节限(原按张数: 24张×1024²ARGB=96MB, 叠加拼图/窗口副本轻松吃满 heap 触发 OOM)。
+    //预算 = 最大 heap 的 1/8, 超预算的条目被逐出
+    private val memCache = object : LruCache<String, Bitmap>(
+        (Runtime.getRuntime().maxMemory() / 1024 / 8).toInt().coerceAtLeast(12 * 1024)
+    ) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount / 1024
     }
 
     //任务表：cacheKey -> Job；换页 diff 用
@@ -648,7 +669,8 @@ object PicGenManager {
                     .build()
                 clientFor("$base/v1/models").newCall(req).execute().use { resp ->
                     code = resp.code
-                    if (resp.isSuccessful) resp.body?.string() else null
+                    //模型列表可能很大, 限读 512KB 防 OOM
+                    if (resp.isSuccessful) resp.peekBody(512L * 1024).string() else null
                 }
             }
             if (data == null) return ModelsDiscovery(null, code, if (code == null) "超时" else null)
@@ -1694,7 +1716,7 @@ object PicGenManager {
             val frags = pageFragments(pageText).take(12)
             if (frags.isNotEmpty()) parts.add(frags.joinToString(", "))
         } else if (PicGenConfig.llmEnable) {
-            parts.add(chatRace(PromptBuilder.buildSummaryPrompt(pageText)) ?: PromptBuilder.buildFallbackPrompt(pageText))
+            parts.add(smartChat(PromptBuilder.buildSummaryPrompt(pageText)) ?: PromptBuilder.buildFallbackPrompt(pageText))
         } else {
             parts.add(PromptBuilder.buildFallbackPrompt(pageText))
         }
@@ -1709,14 +1731,25 @@ object PicGenManager {
     }
 
     //① 三章摘要词缓存：章号 → 关键词串
-    private val chapterKwMutex = Mutex()
     @Volatile
     private var chapterKwCache: Pair<Int, String>? = null
+    //单飞: 原来用 Mutex 是"串行等待", 5 个并发页各等 10s = 第 5 页拖 50s 才开生图。
+    //改为共享同一个 Deferred, 各调用方独立限时, 超时就用正则兜底, 后台算完仍会进缓存
+    @Volatile private var chapterKwJob: Deferred<String?>? = null
+    @Volatile private var chapterKwJobIdx = -1
 
-    private suspend fun chapterKeywords(): String? = chapterKwMutex.withLock {
-        val book = ReadBook.book ?: return@withLock null
+    private suspend fun chapterKeywords(): String? {
+        val book = ReadBook.book ?: return null
         val idx = ReadBook.durChapterIndex
-        chapterKwCache?.takeIf { it.first == idx }?.let { return@withLock it.second.ifBlank { null } }
+        chapterKwCache?.takeIf { it.first == idx }?.let { return it.second.ifBlank { null } }
+        val job = chapterKwJob?.takeIf { it.isActive && chapterKwJobIdx == idx }
+            ?: scope.async {
+                computeChapterKeywords(book, idx)
+            }.also { chapterKwJob = it; chapterKwJobIdx = idx }
+        return withTimeoutOrNull(CHAT_WAIT_MS + 2_000L) { job.await() }
+    }
+
+    private suspend fun computeChapterKeywords(book: Book, idx: Int): String? {
         val chapters = withContext(Dispatchers.IO) {
             try {
                 appDb.bookChapterDao.getChapterList(book.bookUrl, (idx - 1).coerceAtLeast(0), idx + 1)
@@ -1724,7 +1757,7 @@ object PicGenManager {
                 LogUtils.d(TAG, "chapter list fail: ${e.message}")
                 null
             }
-        } ?: return@withLock null
+        } ?: return null
         val sb = StringBuilder()
         for (ch in chapters) {
             try {
@@ -1733,10 +1766,10 @@ object PicGenManager {
                 LogUtils.d(TAG, "chapter content fail: ${e.message}")
             }
         }
-        if (sb.isBlank()) return@withLock null
-        val kw = chatRace(PromptBuilder.buildChapterPrompt(sb.toString())) ?: ""
+        if (sb.isBlank()) return null
+        val kw = smartChat(PromptBuilder.buildChapterPrompt(sb.toString())) ?: ""
         chapterKwCache = idx to kw
-        kw.ifBlank { null }
+        return kw.ifBlank { null }
     }
 
     /** 本页文字是否过少：少于 100 个汉字且少于 200 个其他字符 */
@@ -1768,6 +1801,21 @@ object PicGenManager {
     }
 
     // ---- TAGS LLM 竞速：omni 优先 combo × 双机 + agnes/sensenova/NIM 文本模型，最先成功赢 ----
+    /** 提示词 LLM 带限时+熔断: 全渠道失败后 2 分钟内不再尝试, 直接走正则兜底 */
+    @Volatile
+    private var chatDownUntil = 0L
+
+    private suspend fun smartChat(prompt: String): String? {
+        //用单调时钟: 模拟器/系统校时会跳 currentTimeMillis, 熔断窗会被误判已过期
+        if (android.os.SystemClock.elapsedRealtime() < chatDownUntil) return null
+        val r = withTimeoutOrNull(CHAT_WAIT_MS) { chatRace(prompt) }
+        if (r == null) {
+            chatDownUntil = android.os.SystemClock.elapsedRealtime() + CHAT_DOWN_MS
+            LogUtils.d(TAG, "chat 全渠道失败, 熔断 ${CHAT_DOWN_MS / 1000}s, 提示词改用正则兜底")
+        }
+        return r
+    }
+
     private suspend fun chatRace(prompt: String): String? {
         val tasks = ArrayList<suspend () -> String?>()
         //omni 网关（探活判定不可达的直接跳过，避免长超时等待）
@@ -1895,11 +1943,21 @@ object PicGenManager {
     // ---- 生图：agnes/sensenova/NIM/omni 多族并行竞速，最先成功赢；本地 pony/qwen 探活后用 ----
     private suspend fun generateImage(prompt: String): Pair<ByteArray, String> {
         val families = ArrayList<suspend () -> Pair<ByteArray, String>?>()
-        //agnes 族：内网网关"实际可用"(开着且未被连败禁用)时禁直连 agnes;
-        //网关坏(连败禁用/探活关闭)时自动解禁, 用户自定义 agnes key 接管——保证阅读总有图
         val userAgnesKeys = userKeys(PicGenConfig.agnesKeysCn).isNotEmpty() || userKeys(PicGenConfig.agnesKeysCom).isNotEmpty()
-        if (userAgnesKeys && !(internalReachable && omniUsable())) {
-            families.add { imageAgnes(prompt) }
+        if (userAgnesKeys) {
+            //原来"内网网关可达就禁 agnes 直连"实测是反的: 网关 mybestvision 110~330s,
+            //agnes-image-2.1-flash 实测 10~18s, 禁掉快的留下慢的 → 就绪率永远上不去。
+            //改为对冲: 网关实测≤30s 才让它先跑 6s(赢则延迟中的 agnes 被取消, 不烧配额);
+            //网关实测慢就不等, agnes 立刻起跑
+            val omniEta = PicGenChannels.OMNI_HOSTS
+                .flatMap { h -> PicGenChannels.OMNI_IMAGE_MODELS.map { m -> avgModelTimeMs(h.name, m) } }
+                .filter { it > 0 }.minOrNull() ?: 0L
+            val hedge = if (internalReachable && omniUsable() && omniEta in 1 until 30_000L)
+                AGNES_HEDGE_DELAY_MS else 0L
+            families.add {
+                if (hedge > 0L) kotlinx.coroutines.delay(hedge)
+                imageAgnes(prompt)
+            }
         }
         //omni 族：连败禁用期内跳过, 5 分钟后由重试/探活恢复
         if ((PicGenConfig.channelOmniWin || PicGenConfig.channelOmniCat) && omniAlive()) {
@@ -2014,11 +2072,8 @@ object PicGenManager {
     }
 
     private suspend fun imageAgnes(prompt: String): Pair<ByteArray, String>? {
-        //内网(win/cat 网关任一可达) → 生图走网关, 不允许直连 agnes(任何 key)
-        if (internalReachable) return null
-        //非内网 → 仅用户自定义 agnes key 参与, 不用内置 key
-        //调度: 每个 token 选其实测最快的模型, 候选按预计完成时间(ETA)升序, 取最快的 AGNES_WAVE 个;
-        //并发(2)与每分钟请求(<9)由 postJsonRequest 的 per-host 信号闸+限流闸兜底, 排队不丢弃
+        //仅用户自定义 agnes key 参与(内网可达时按 ETA 对冲入场, 见 generateImage)
+        //调度: 每 key 选其实测最快模型, 按 ETA 升序取最快的 AGNES_WAVE 个并行(实测 3 并行无限制)
         val candidates = ArrayList<Quadruple<String, String, String, Long>>() //base, token, siteKey, eta
         for (site in PicGenChannels.AGNES_SITES) {
             val custom = if (site.key == "agnes_cn") PicGenConfig.agnesKeysCn else PicGenConfig.agnesKeysCom
@@ -2292,7 +2347,9 @@ object PicGenManager {
         } catch (e: Exception) {
             url
         }
-        return serverSemaphores.getOrPut(host) { Semaphore(2) }
+        //实测 agnes .cn 3 并行 9~10s 全成功: 并发闸从 2 放宽到 3(仅 agnes, 其它站仍 2)
+        return if (host.contains("agnes-ai")) serverSemaphores.getOrPut(host) { Semaphore(3) }
+        else serverSemaphores.getOrPut(host) { Semaphore(2) }
     }
 
     //agnes 限流：.cn/.com 是两个不同服务器, 各自最多 2 并发(信号闸)且每分钟 ≤8 个请求(滑动窗口)
@@ -2492,14 +2549,20 @@ object PicGenManager {
         val mosaic = Bitmap.createBitmap(cell * 4, cell * 4, Bitmap.Config.ARGB_8888)
         val canvas = android.graphics.Canvas(mosaic)
         val paint = android.graphics.Paint().apply { isAntiAlias = true; isFilterBitmap = true }
+        //直接缩放画到格子: 原来每格 centerCrop 生成中间位图再画, 16 格×每 30s 一轮纯浪费
+        val dst = android.graphics.RectF()
+        val src = android.graphics.Rect()
         for (i in 0 until 16) {
             val (_, f, _) = scored[(offset * 16 + i) % scored.size]
             val bmp = decodeScaled(f, cell)
             if (bmp != null) {
-                val x = (i % 4) * cell
-                val y = (i / 4) * cell
-                canvas.drawBitmap(centerCrop(bmp, cell), x.toFloat(), y.toFloat(), paint)
-                if (bmp !== mosaic) bmp.recycle()
+                val s = minOf(bmp.width, bmp.height)
+                src.set((bmp.width - s) / 2, (bmp.height - s) / 2,
+                    (bmp.width + s) / 2, (bmp.height + s) / 2)
+                dst.set((i % 4) * cell.toFloat(), (i / 4) * cell.toFloat(),
+                    (i % 4) * cell + cell.toFloat(), (i / 4) * cell + cell.toFloat())
+                canvas.drawBitmap(bmp, src, dst, paint)
+                bmp.recycle()
             }
         }
         return mosaic
@@ -2539,22 +2602,22 @@ object PicGenManager {
     private fun isBlackImage(bytes: ByteArray): Boolean {
         val opts = BitmapFactory.Options().apply { inSampleSize = 8 }
         val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return false
-        var sum = 0L
+        //一次性取整块像素再采样: getPixel 逐点走 JNI, 大图慢一个数量级
         val w = bmp.width
         val h = bmp.height
+        val pixels = IntArray(w * h)
+        bmp.getPixels(pixels, 0, w, 0, 0, w, h)
+        bmp.recycle()
         val step = (w * h / 100).coerceAtLeast(1)
+        var sum = 0L
         var sampled = 0
         var i = 0
-        while (i < w * h) {
-            val x = i % w
-            val y = i / w
-            if (y >= h) break
-            val px = bmp.getPixel(x, y)
+        while (i < pixels.size) {
+            val px = pixels[i]
             sum += (px shr 16 and 0xFF) + (px shr 8 and 0xFF) + (px and 0xFF)
             sampled++
             i += step
         }
-        bmp.recycle()
         val avg = if (sampled == 0) 255.0 else sum.toDouble() / sampled / 3.0
         return avg < 8.0   //均值 < 8 视为全黑
     }
@@ -2588,6 +2651,53 @@ object PicGenManager {
     /** 生图任务表占用数量（预读放量用） */
     fun isBusy(threshold: Int): Boolean = jobs.size >= threshold
 
+    /**
+     * 排版位移容错: 精确 key 未命中时, 在同章缓存里找文字最相似的图。
+     * key 是"章号+页首字符偏移", 字体/行距/窗口宽度任何变化都会挪动页边界,
+     * 老缓存全部对不上号——缓存里明明有图, 窗口却空白(用户实测)。
+     */
+    suspend fun findSimilarCachedKey(chapterIndex: Int, pageText: String): String? =
+        withContext(Dispatchers.IO) {
+            val prefix = "c$chapterIndex@p"
+            val cands = cacheDir.list()?.filter { it.startsWith(prefix) && it.endsWith(".png") }
+                ?: return@withContext null
+            if (cands.isEmpty() || pageText.isBlank()) return@withContext null
+            val book = ReadBook.book ?: return@withContext null
+            val chapter = appDb.bookChapterDao.getChapter(book.bookUrl, chapterIndex)
+                ?: return@withContext null
+            val content = BookHelp.getContent(book, chapter) ?: return@withContext null
+            val target = triGrams(pageText)
+            if (target.isEmpty()) return@withContext null
+            var bestKey: String? = null
+            var bestScore = 0.35
+            for (f in cands) {
+                val pos = f.removePrefix(prefix).removeSuffix(".png").toIntOrNull() ?: continue
+                if (pos >= content.length) continue
+                val seg = content.substring(pos, minOf(content.length, pos + pageText.length + 200))
+                val score = jaccard(target, triGrams(seg))
+                if (score > bestScore) {
+                    bestScore = score
+                    bestKey = f.removeSuffix(".png")
+                }
+            }
+            if (bestKey != null) LogUtils.d(TAG, "位移容错命中: $bestKey (${"%.2f".format(bestScore)})")
+            bestKey
+        }
+
+    private fun triGrams(s: String): Set<String> {
+        val t = s.filterNot { it.isWhitespace() }
+        if (t.length < 3) return emptySet()
+        val set = HashSet<String>(t.length)
+        for (i in 0..t.length - 3) set.add(t.substring(i, i + 3))
+        return set
+    }
+
+    private fun jaccard(a: Set<String>, b: Set<String>): Double {
+        if (a.isEmpty() || b.isEmpty()) return 0.0
+        var inter = 0
+        for (g in a) if (b.contains(g)) inter++
+        return inter.toDouble() / (a.size + b.size - inter)
+    }
     /** 某页生图信息："提示词\n来源(model@site)"，未记录返回 null（图片窗口诊断层用） */
     fun infoFor(cacheKey: String): String? = genInfoCache[cacheKey]
 

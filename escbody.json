@@ -1,0 +1,1 @@
+{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "omniroute_web_search", "arguments": {"query": "\u795e\u7684\u6a21\u4eff\u72af \u9752\u886b\u53d6\u9189 \u5c0f\u8bf4", "max_results": 3, "provider": "tavily-search"}}}

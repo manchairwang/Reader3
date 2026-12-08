@@ -61,6 +61,7 @@ class BookSourceAdapter(
                     && oldItem.enabled == newItem.enabled
                     && oldItem.enabledExplore == newItem.enabledExplore
                     && oldItem.hasExploreUrl == newItem.hasExploreUrl
+                    && oldItem.respondTime == newItem.respondTime
         }
 
         override fun getChangePayload(oldItem: BookSourcePart, newItem: BookSourcePart): Any? {
@@ -72,6 +73,9 @@ class BookSourceAdapter(
             }
             if (oldItem.enabled != newItem.enabled) {
                 payload.putBoolean("enabled", newItem.enabled)
+            }
+            if (oldItem.respondTime != newItem.respondTime) {
+                payload.putBoolean("upSpeed", true)
             }
             if (oldItem.enabledExplore != newItem.enabledExplore ||
                 oldItem.hasExploreUrl != newItem.hasExploreUrl
@@ -104,6 +108,7 @@ class BookSourceAdapter(
                 cbBookSource.isChecked = selected.contains(item)
                 upCheckSourceMessage(binding, item)
                 upShowExplore(ivExplore, item)
+                upSpeedBar(vSpeedBar, item)
                 upSourceHost(binding, holder.layoutPosition)
             } else {
                 for (i in payloads.indices) {
@@ -113,6 +118,7 @@ class BookSourceAdapter(
                             "enabled" -> swtEnabled.isChecked = bundle.getBoolean("enabled")
                             "upName" -> cbBookSource.text = item.getDisPlayNameGroup()
                             "upExplore" -> upShowExplore(ivExplore, item)
+                            "upSpeed" -> upSpeedBar(vSpeedBar, item)
                             "selected" -> cbBookSource.isChecked = selected.contains(item)
                             "checkSourceMessage" -> upCheckSourceMessage(binding, item)
                             "upSourceHost" -> upSourceHost(binding, holder.layoutPosition)
@@ -227,6 +233,26 @@ class BookSourceAdapter(
                 iv.contentDescription = context.getString(R.string.tag_explore_disabled)
             }
         }
+    }
+
+    /** 速度竖条: 贴右缘, respondTime 越小越快, 条越高; 未测速(respondTime=默认)或禁用则隐藏。
+     * 映射: 500ms→100dp, 5000ms→20dp, 线性插值, 夹在 20-100dp。 */
+    private fun upSpeedBar(bar: View, source: BookSourcePart) {
+        val ms = source.respondTime
+        if (!source.enabled || ms <= 0 || ms >= 600_000L) {
+            bar.gone()
+            return
+        }
+        val dp = (100 - (ms - 500) * 80f / 4500f).coerceIn(20f, 100f)
+        val px = (dp * context.resources.displayMetrics.density).toInt()
+        //高度没变就不动 LayoutParams: 每项无脑 requestLayout 会拖垮 2000 项列表滚动
+        val lp = bar.layoutParams
+        if (lp.height != px) {
+            lp.height = px
+            bar.layoutParams = lp
+        }
+        bar.visible()
+        bar.contentDescription = "速度 ${ms}ms"
     }
 
     private fun upCheckSourceMessage(

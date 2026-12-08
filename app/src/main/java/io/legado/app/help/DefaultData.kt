@@ -40,7 +40,25 @@ object DefaultData {
                 it.printOnDebug()
             }
         }
+        //内置 Kokoro 在线朗读规则补种: 不走版本号(本地打包 versionCode 不变,
+        //上面的版本块永远不成立), 用独立标记补一次, 缺哪条补哪条
+        if (!LocalConfig.kokoroTtsSeeded) {
+            Coroutine.async {
+                //REPLACE 覆盖同 id 旧条目: 规则/名称改版后能就地更新, 不会残留老名字
+                val kokoro = httpTTS.filter { it.id in KOKORO_TTS_ID_MIN..KOKORO_TTS_ID_MAX }
+                if (kokoro.isNotEmpty()) {
+                    appDb.httpTTSDao.insert(*kokoro.toTypedArray())
+                }
+                LocalConfig.kokoroTtsSeeded = true
+            }.onError {
+                it.printOnDebug()
+            }
+        }
     }
+
+    /** 内置 Kokoro 规则 id 段(-205..-198), 与 defaultData/httpTTS.json 对应 */
+    private const val KOKORO_TTS_ID_MIN = -205L
+    private const val KOKORO_TTS_ID_MAX = -198L
 
     val httpTTS: List<HttpTTS> by lazy {
         val json =

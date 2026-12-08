@@ -84,7 +84,8 @@ interface BookSourceDao {
 
     @Query(
         """select * from book_sources_part 
-        where enabledExplore = 1 and hasExploreUrl = 1 order by customOrder asc"""
+        where enabledExplore = 1 and hasExploreUrl = 1 
+        order by respondTime asc, customOrder asc"""
     )
     fun flowExplore(): Flow<List<BookSourcePart>>
 

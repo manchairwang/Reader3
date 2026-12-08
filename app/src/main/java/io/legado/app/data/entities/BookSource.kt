@@ -81,6 +81,9 @@ data class BookSource(
     var exploreUrl: String? = null,
     // 发现筛选规则
     var exploreScreen: String? = null,
+    // 各栏目实测可用的排序维度, json 形如 {"都市":"字评"}。
+    // 随书源导出/导入走, 换设备导入后立刻就有徽章, 不用重新全库扫一遍
+    var exploreKindChars: String? = null,
     // 发现规则
     var ruleExplore: ExploreRule? = null,
     // 搜索url

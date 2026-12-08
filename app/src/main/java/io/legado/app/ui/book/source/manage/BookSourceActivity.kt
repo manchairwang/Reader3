@@ -66,11 +66,13 @@ import io.legado.app.utils.startActivity
 import io.legado.app.utils.toastOnUi
 import io.legado.app.utils.transaction
 import io.legado.app.utils.viewbindingdelegate.viewBinding
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Dispatchers.IO
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
@@ -97,7 +99,7 @@ class BookSourceActivity : VMBaseActivity<ActivityBookSourceBinding, BookSourceV
     private var checkMessageRefreshJob: Job? = null
     private val groups = linkedSetOf<String>()
     private var groupMenu: SubMenu? = null
-    override var sort = BookSourceSort.Default
+    override var sort = BookSourceSort.Weight
         private set
     override var sortAscending = true
         private set
@@ -166,6 +168,17 @@ class BookSourceActivity : VMBaseActivity<ActivityBookSourceBinding, BookSourceV
         val sortSubMenu = menu.findItem(R.id.action_sort).subMenu!!
         sortSubMenu.findItem(R.id.menu_sort_desc).isChecked = !sortAscending
         sortSubMenu.setGroupCheckable(R.id.menu_group_sort, true, true)
+        //勾选态跟随当前排序(默认智能排序), 否则重进界面勾选和实际排序不一致
+        val sortItemId = when (sort) {
+            BookSourceSort.Default -> R.id.menu_sort_manual
+            BookSourceSort.Weight -> R.id.menu_sort_auto
+            BookSourceSort.Name -> R.id.menu_sort_name
+            BookSourceSort.Url -> R.id.menu_sort_url
+            BookSourceSort.Update -> R.id.menu_sort_time
+            BookSourceSort.Respond -> R.id.menu_sort_respondTime
+            BookSourceSort.Enable -> R.id.menu_sort_enable
+        }
+        sortSubMenu.findItem(sortItemId)?.isChecked = true
         upGroupMenu()
         return super.onPrepareOptionsMenu(menu)
     }
@@ -340,14 +353,22 @@ class BookSourceActivity : VMBaseActivity<ActivityBookSourceBinding, BookSourceV
                             .thenByDescending { it.lastUpdateTime })
                 } else if (sortAscending) {
                     when (sort) {
-                        BookSourceSort.Weight -> data.sortedBy { it.weight }
+                        BookSourceSort.Weight -> data.sortedWith(
+                            compareBy<BookSourcePart> { it.weight }
+                                .thenBy { it.respondTime }
+                        )
+
                         BookSourceSort.Name -> data.sortedWith { o1, o2 ->
                             o1.bookSourceName.cnCompare(o2.bookSourceName)
                         }
 
                         BookSourceSort.Url -> data.sortedBy { it.bookSourceUrl }
                         BookSourceSort.Update -> data.sortedByDescending { it.lastUpdateTime }
-                        BookSourceSort.Respond -> data.sortedBy { it.respondTime }
+                        BookSourceSort.Respond -> data.sortedWith(
+                            compareBy<BookSourcePart> { !it.enabled }
+                                .thenBy { it.respondTime }
+                        )
+
                         BookSourceSort.Enable -> data.sortedWith { o1, o2 ->
                             var sort = -o1.enabled.compareTo(o2.enabled)
                             if (sort == 0) {
@@ -360,14 +381,22 @@ class BookSourceActivity : VMBaseActivity<ActivityBookSourceBinding, BookSourceV
                     }
                 } else {
                     when (sort) {
-                        BookSourceSort.Weight -> data.sortedByDescending { it.weight }
+                        BookSourceSort.Weight -> data.sortedWith(
+                            compareByDescending<BookSourcePart> { it.weight }
+                                .thenByDescending { it.respondTime }
+                        )
+
                         BookSourceSort.Name -> data.sortedWith { o1, o2 ->
                             o2.bookSourceName.cnCompare(o1.bookSourceName)
                         }
 
                         BookSourceSort.Url -> data.sortedByDescending { it.bookSourceUrl }
                         BookSourceSort.Update -> data.sortedBy { it.lastUpdateTime }
-                        BookSourceSort.Respond -> data.sortedByDescending { it.respondTime }
+                        BookSourceSort.Respond -> data.sortedWith(
+                            compareByDescending<BookSourcePart> { it.enabled }
+                                .thenByDescending { it.respondTime }
+                        )
+
                         BookSourceSort.Enable -> data.sortedWith { o1, o2 ->
                             var sort = o1.enabled.compareTo(o2.enabled)
                             if (sort == 0) {
@@ -627,15 +656,52 @@ class BookSourceActivity : VMBaseActivity<ActivityBookSourceBinding, BookSourceV
             snackbar.show()
             viewModel.checkSpeedAndCleanup(
                 onProgress = { checked, total ->
-                    snackbar.setText(getString(R.string.check_speed_running, checked, total))
+                    runOnUiThread {
+                        snackbar.setText(getString(R.string.check_speed_running, checked, total))
+                    }
                 },
-                onResult = { ok, disabled, deleted ->
+                onResult = { ok, disabled, failCandidates ->
                     snackbar.dismiss()
-                    toastOnUi(getString(R.string.check_speed_done, ok, disabled, deleted))
+                    toastOnUi(getString(R.string.check_speed_done, ok, disabled, 0))
                     //测速完切响应速度排序并刷新
                     sort = BookSourceSort.Default
                     sortAscending = true
                     upBookSource(searchView.query?.toString())
+                    //连续失败≥3 次的源, 显示失败次数统计, 让用户输入删除阈值
+                    if (failCandidates.isNotEmpty()) {
+                        val sorted = failCandidates.sortedByDescending { it.second }
+                        val detail = sorted.take(8).joinToString("\n") { (src, cnt) ->
+                            "${src.bookSourceName}: ${cnt}次"
+                        }
+                        val more = if (sorted.size > 8) "\n…等共 ${sorted.size} 个" else ""
+                        val maxFail = sorted.firstOrNull()?.second ?: 0
+                        val et = android.widget.EditText(this@BookSourceActivity).apply {
+                            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+                            hint = "删除阈值(连续失败次数≥此值则删, 默认3)"
+                            setText("3")
+                        }
+                        val container = android.widget.FrameLayout(this@BookSourceActivity).apply {
+                            val padding = (16 * resources.displayMetrics.density).toInt()
+                            setPadding(padding, padding, padding, padding)
+                            addView(et)
+                        }
+                        alert(
+                            title = "批量删除失效源",
+                            message = "以下源连续多次测速失败:\n" +
+                                detail + more +
+                                "\n\n最高失败 ${maxFail} 次。\n输入阈值, 连续失败≥阈值的源会被删除。"
+                        ) {
+                            customView { container }
+                            okButton {
+                                val threshold = et.text.toString().toIntOrNull() ?: 3
+                                val toDelete = sorted.filter { it.second >= threshold }
+                                toDelete.forEach { (src, _) -> appDb.bookSourceDao.delete(src.bookSourceUrl) }
+                                upBookSource(searchView.query?.toString())
+                                toastOnUi("已删除 ${toDelete.size} 个源(阈值=$threshold)")
+                            }
+                            cancelButton()
+                        }
+                    }
                 }
             )
         }

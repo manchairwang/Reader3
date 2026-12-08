@@ -1230,14 +1230,22 @@ class ReadBookActivity : BaseReadBookActivity(),
      * 预读策略：当前章剩余真实分页全部取来自动生成（与阅读 key 一致，缓存可复用），
      * 到章末用 nextPage 跨章继续取下一页；跳页时任务由管理器 diff 自动放弃。
      */
-    private fun triggerPicGen() = binding.run {
-        if (!PicGenConfig.windowShow) return
-        try {
-            triggerPicGenInner()
-        } catch (e: Exception) {
-            //打开书/翻页路径上的任何异常都不冒泡(否则 CrashHandler 会长 toast 整段栈),
-            //只记录, 图片窗口下一轮翻页会自愈重查
-            LogUtils.d("PicGen", "triggerPicGen: ${e.message}")
+    private fun triggerPicGen() {
+        //ReadBook.contentLoadFinish 的 offset==0 分支在 IO 协程调 curPageChanged()->pageChanged(),
+        //View 触碰必须在主线程; 非主线程直接 post, 生图任务不再被异常吞掉(缓存有图窗口却空白)
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            binding.picWindow.post { triggerPicGen() }
+            return
+        }
+        binding.run {
+            if (!PicGenConfig.windowShow) return
+            try {
+                triggerPicGenInner()
+            } catch (e: Exception) {
+                //打开书/翻页路径上的任何异常都不冒泡(否则 CrashHandler 会长 toast 整段栈),
+                //只记录, 图片窗口下一轮翻页会自愈重查
+                LogUtils.d("PicGen", "triggerPicGen: ${e.message}")
+            }
         }
     }
 
@@ -1279,14 +1287,18 @@ class ReadBookActivity : BaseReadBookActivity(),
         }
         if (pages.isEmpty() || pages.first().second.isBlank()) return
         val key = pages.first().first
+        //容错查询需要章号+页文字(排版位移后 key 对不上, 靠文字相似度找同章缓存图)
+        val curPage = readView.pageFactory.curPage
+        val chapterIndex = curPage.chapterIndex
+        val pageText = curPage.text
         //同页重复触发(翻页回调多次/排版重排)不闪烁，但若上轮显示未完成(无图)则重查缓存自愈
         if (key != currentPicKey) {
             currentPicKey = key
-            showPicForKey(key)
+            showPicForKey(key, chapterIndex, pageText)
             //左上角就绪率随翻页刷新(最近20页平均)
             picWindow.showReadyRate(PicGenManager.avgReadyRate())
         } else if (!picWindow.hasImage()) {
-            showPicForKey(key)
+            showPicForKey(key, chapterIndex, pageText)
         }
         PicGenManager.onVisiblePagesChanged(pages)
     }
@@ -1296,30 +1308,34 @@ class ReadBookActivity : BaseReadBookActivity(),
      * 兜底防回调竞态：onImageReady 可能因 key 错位/协程取消错过，之后图片写入缓存，
      * 必须复查才能让"当前页"最终显示(否则要翻到下一页才能看到本页缓存图)
      */
-    private fun showPicForKey(key: String): Unit = binding.picWindow.run {
+    private fun showPicForKey(key: String, chapterIndex: Int = -1, pageText: String = ""): Unit = binding.picWindow.run {
         //线程安全: 该方法可能从 IO 排版协程(contentLoadFinish)间接触发,
         //缓存命中路径 setBitmap 直接摸 View, 非主线程会 CalledFromWrongThreadException
         if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
-            post { showPicForKey(key) }
+            post { showPicForKey(key, chapterIndex, pageText) }
             return@run
         }
         PicGenManager.cachedBitmap(key)?.let {
             //就绪率统计: 缓存命中即"出现"
+            LogUtils.d("PicGen", "showPicForKey HIT key=$key ${it.width}x${it.height}")
             PicGenManager.onImageShown(key)
             setBitmap(it)
             showInfo(PicGenManager.infoFor(key))
         } ?: run {
+            LogUtils.d("PicGen", "showPicForKey MISS key=$key")
             showLoading(key)
             removeCallbacks(picRecheckRunnable)
             picRecheckRunnable = Runnable {
                 //守卫: 翻页后此闭包捕获的 key 已过期, 不能把旧页图设到新页上
                 if (key != currentPicKey) return@Runnable
                 if (hasImage()) return@Runnable
-                val bmp = PicGenManager.cachedBitmap(key)
+                val bmp = runCatching { PicGenManager.cachedBitmap(key) }.getOrNull()
                 if (bmp != null) {
-                    PicGenManager.onImageShown(key)
-                    setBitmap(bmp)
-                    showInfo(PicGenManager.infoFor(key))
+                    runCatching {
+                        PicGenManager.onImageShown(key)
+                        setBitmap(bmp)
+                        showInfo(PicGenManager.infoFor(key))
+                    }
                 } else {
                     //未就绪继续等: 复查不再设次数上限(原 45×2s=90s 停, 但生图竞速超时
                     //115s、失败退避最长 5min, 停后落缓存的图再也上不了屏)。守卫保证停:
@@ -1328,6 +1344,25 @@ class ReadBookActivity : BaseReadBookActivity(),
                 }
             }
             postDelayed(picRecheckRunnable, 3000L)
+            //排版位移容错: 页边界变了导致 key 对不上, 但同章有图 → 按文字相似度取一张
+            if (chapterIndex >= 0 && pageText.isNotBlank()) {
+                lifecycleScope.launch {
+                    //整段兜住: 查库/读章节/解码图任一抛异常都不该崩阅读界面
+                    runCatching {
+                        val alt = PicGenManager.findSimilarCachedKey(chapterIndex, pageText)
+                            ?: return@launch
+                        if (key != currentPicKey || hasImage()) return@launch
+                        PicGenManager.cachedBitmap(alt)?.let {
+                            LogUtils.d("PicGen", "位移容错显示 $alt (当前 $key)")
+                            PicGenManager.onImageShown(alt)
+                            setBitmap(it)
+                            showInfo(PicGenManager.infoFor(alt))
+                        }
+                    }.onFailure {
+                        LogUtils.e("PicGen", "位移容错失败: ${it.message}")
+                    }
+                }
+            }
         }
     }
 

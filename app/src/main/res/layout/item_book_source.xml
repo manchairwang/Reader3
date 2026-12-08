@@ -89,15 +89,31 @@
         app:layout_constraintTop_toBottomOf="@id/barrier"
         tools:ignore="RtlHardcoded" />
 
+    <!-- 发现页圆点: 贴左缘(绿=有且启用, 红=有但禁用, 无=无发现页) -->
     <io.legado.app.ui.widget.image.CircleImageView
         android:id="@+id/iv_explore"
-        android:layout_width="8dp"
-        android:layout_height="8dp"
+        android:layout_width="12dp"
+        android:layout_height="12dp"
+        android:layout_marginEnd="8dp"
         android:scaleType="centerCrop"
         android:scrollbars="none"
         android:src="@color/md_green_600"
-        app:layout_constraintRight_toRightOf="@id/iv_menu_more"
-        app:layout_constraintTop_toTopOf="@id/iv_menu_more" />
+        app:layout_constraintBottom_toBottomOf="@id/cb_book_source"
+        app:layout_constraintLeft_toLeftOf="parent"
+        app:layout_constraintRight_toLeftOf="@id/cb_book_source"
+        app:layout_constraintTop_toTopOf="@id/cb_book_source" />
+
+    <!-- 速度竖条: 贴右缘, 高度按 respondTime(快=长), 替代原横向条(会盖字) -->
+    <View
+        android:id="@+id/v_speed_bar"
+        android:layout_width="6dp"
+        android:layout_height="24dp"
+        android:background="@color/md_green_600"
+        android:visibility="gone"
+        app:layout_constraintRight_toRightOf="parent"
+        app:layout_constraintTop_toBottomOf="@id/barrier"
+        tools:ignore="RtlHardcoded"
+        tools:visibility="visible" />
 
     <TextView
         android:id="@+id/iv_debug_text"

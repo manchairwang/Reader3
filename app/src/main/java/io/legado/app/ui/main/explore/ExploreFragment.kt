@@ -10,6 +10,7 @@ import androidx.core.view.isGone
 import androidx.fragment.app.viewModels
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import io.legado.app.R
@@ -23,6 +24,8 @@ import io.legado.app.help.config.AppConfig
 import io.legado.app.lib.dialogs.alert
 import io.legado.app.lib.theme.primaryColor
 import io.legado.app.lib.theme.primaryTextColor
+import io.legado.app.help.source.ExploreAudit
+import io.legado.app.utils.toastOnUi
 import io.legado.app.ui.book.explore.ExploreShowActivity
 import io.legado.app.ui.book.search.SearchActivity
 import io.legado.app.ui.book.search.SearchScope
@@ -71,6 +74,15 @@ class ExploreFragment() : VMBaseFragment<ExploreViewModel>(R.layout.fragment_exp
     private var exploreFlowJob: Job? = null
     private var groupsMenu: SubMenu? = null
 
+    /**
+     * 从栏目列表页返回时刷新徽章: 栏目里实测到的排序维度写进了缓存,
+     * 但 RecyclerView 不会自己重绑, 不刷新就会一直显示旧的(猜测)徽章
+     */
+    override fun onResume() {
+        super.onResume()
+        if (isVisible) adapter.notifyDataSetChanged()
+    }
+
     override fun onFragmentCreated(view: View, savedInstanceState: Bundle?) {
         setSupportToolbar(binding.titleBar.toolbar)
         initSearchView()
@@ -82,6 +94,8 @@ class ExploreFragment() : VMBaseFragment<ExploreViewModel>(R.layout.fragment_exp
     override fun onCompatCreateOptionsMenu(menu: Menu) {
         super.onCompatCreateOptionsMenu(menu)
         menuInflater.inflate(R.menu.main_explore, menu)
+        menu.add(Menu.NONE, MENU_AUDIT, Menu.NONE, "全库栏目体检")
+            .setShowAsAction(MenuItem.SHOW_AS_ACTION_NEVER)
         groupsMenu = menu.findItem(R.id.menu_group)?.subMenu
         upGroupsMenu()
     }
@@ -183,9 +197,67 @@ class ExploreFragment() : VMBaseFragment<ExploreViewModel>(R.layout.fragment_exp
 
     override fun onCompatOptionsItemSelected(item: MenuItem) {
         super.onCompatOptionsItemSelected(item)
+        if (item.itemId == MENU_AUDIT) {
+            startAudit()
+            return
+        }
         if (item.groupId == R.id.menu_group_text) {
             searchView.setQuery("group:${item.title}", true)
         }
+    }
+
+    /**
+     * 全库栏目体检: 后台把每个栏目抓一遍, 空栏目隐藏、徽章换成实测。
+     * 体检本身跑在应用级作用域, 关掉进度框也算在跑; 结束时弹窗告知。
+     */
+    private fun startAudit() {
+        if (ExploreAudit.running) {
+            toastOnUi("体检正在进行")
+            return
+        }
+        ExploreAudit.run()
+        showAuditProgress()
+    }
+
+    private fun showAuditProgress() {
+        val dialog = androidx.appcompat.app.AlertDialog.Builder(requireContext())
+            .setTitle("全库栏目体检")
+            .setMessage("准备中…")
+            .setNeutralButton("后台运行") { d, _ -> d.dismiss() }
+            .setNegativeButton("停止") { _, _ -> ExploreAudit.cancel() }
+            .create()
+        dialog.show()
+        viewLifecycleOwner.lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                launch {
+                    ExploreAudit.progress.collect { p ->
+                        if (p != null && dialog.isShowing) {
+                            val msg = "${p.done}/${p.total}  空栏目 ${p.dead}  失败 ${p.failed}  ${p.current}"
+                            dialog.setMessage(msg)
+                            //AlertDialog 的 setMessage 在某些机型上不刷新, 直接改 TextView
+                            (dialog.findViewById<android.widget.TextView>(android.R.id.message))
+                                ?.text = msg
+                        }
+                    }
+                }
+                launch {
+                    ExploreAudit.finish.collect { p ->
+                        if (p == null) return@collect
+                        ExploreAudit.finish.value = null
+                        if (dialog.isShowing) dialog.dismiss()
+                        adapter.notifyDataSetChanged()
+                        alert(
+                            "全库栏目体检" + if (p.current == "已停止") "已停止" else "完成",
+                            "${p.done}/${p.total}  空栏目 ${p.dead}  失败 ${p.failed}"
+                        ) { yesButton { adapter.notifyDataSetChanged() } }
+                    }
+                }
+            }
+        }
+    }
+
+    private companion object {
+        const val MENU_AUDIT = 0x51F1
     }
 
     override fun scrollTo(pos: Int) {

@@ -1,0 +1,14 @@
+<?xml version='1.0' encoding='utf-8' standalone='yes' ?>
+<map>
+    <boolean name="picWindowShow" value="false" />
+    <string name="picGenAgnesKeysCom">sk-F1rCNNFzhgSmRi2QTXWQM5EWKusax1aoAD1tTvpoqwWQPcyd&#10;sk-MhVXKAesWUojwFCvaKKaW6p5dfOWMWWjBt7YjzkmVPnjBp4O&#10;sk-1pDgDCa1OtK7JU6XGKOYFjqkOgISB18gYLZIDcoEvluOSDgk&#10;sk-3QVNEOty1o80uxyX4CsxPuc085SwMcAk4aLNGj2Nfi0qfeah</string>
+    <string name="picGenSensenovaKeysCn">sk-HavhClFVxhLcWI9u6sQXrXbDiC9qvuOw&#10;sk-N8vYf924EZ6kHPFFId2Rk5hRnNwQWr8x&#10;sk-A49bOduI5r4PZjnw74Q6UOMlFwwzF41V&#10;sk-DYRIPUmG8b9vOUbEfoU2FvPteXvVjZBa&#10;sk-R6pAN7o1oMUdyHi2ugMcEb2D4e5kxkzd</string>
+    <string name="picGenNimKeys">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 &#10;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&#10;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&#10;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</string>
+    <boolean name="picGenChannelAgnesCom" value="false" />
+    <boolean name="picWindowShowInfo" value="false" />
+    <boolean name="picGenChannelOmniWin" value="true" />
+    <string name="picGenSensenovaKeysCom">sk-x8opfJGiYGm2T1keOUPdjhy7EfwvA4aJ&#10;sk-b1rtjTVdGhiFCKNjvYg24OXyyBWBlk71</string>
+    <string name="picGenAgnesKeysCn">sk-V3bHQQy6Fhw0RnWznCyBrFAk6bSUziLeo8Kjqmey5iE21qlI&#10;sk-y931juFcWiduQ9o4s0EvfYYfPOD4mQEhCB2xBPwKQVsy6Nax&#10;sk-aRVpCaPKPMtCKxPUNMxLM4wIpMIEmsS4eJWSRIu5TU955XWD&#10;sk-YLExvoNtwlVBM9ApAshy6PanXZ8AkwLzpOMVMHNdaZUnWx6E</string>
+    <boolean name="picGenChannelAgnesCn" value="false" />
+    <boolean name="picGenChannelOmniCat" value="false" />
+</map>

@@ -17,6 +17,7 @@ import io.legado.app.databinding.ItemFindBookBinding
 import io.legado.app.help.coroutine.Coroutine
 import io.legado.app.help.source.clearExploreKindsCache
 import io.legado.app.help.source.exploreKinds
+import io.legado.app.data.appDb
 import io.legado.app.lib.theme.accentColor
 import io.legado.app.ui.login.SourceLoginActivity
 import io.legado.app.ui.widget.dialog.TextDialog
@@ -55,6 +56,11 @@ class ExploreAdapter(context: Context, val callBack: CallBack) :
             }
             if (payloads.isEmpty()) {
                 tvName.text = item.bookSourceName
+                //排序能力标注: 一字一圈。实测过的站点实心, 没进过栏目只能按规则猜的做淡化,
+                //免得出现"标了评但没有评分按钮"这种空口承诺
+                val badge = io.legado.app.help.source.ExploreSortHelp.siteBadge(item)
+                upSortBadges(llSortBadges, tvSortBadge1, tvSortBadge2, tvSortBadge3,
+                    badge.chars, badge.confirmed)
             }
             if (exIndex == holder.layoutPosition) {
                 ivStatus.setImageResource(R.drawable.ic_arrow_down)
@@ -83,14 +89,79 @@ class ExploreAdapter(context: Context, val callBack: CallBack) :
         }
     }
 
+    /** 排序能力徽章: 每个字一个独立圆圈, 依次填入 字/评/新 中可用的那几个 */
+    private fun upSortBadges(
+        container: android.view.ViewGroup,
+        b1: TextView, b2: TextView, b3: TextView,
+        chars: String,
+        confirmed: Boolean
+    ) {
+        if (chars.isEmpty()) {
+            container.gone()
+            return
+        }
+        val badges = arrayOf(b1, b2, b3)
+        //规则猜的还没实测: 整组淡化到 45%, 视觉上区分"确定"和"可能"
+        container.alpha = if (confirmed) 1f else 0.45f
+        for (i in badges.indices) {
+            val c = chars.getOrNull(i)
+            if (c == null) {
+                badges[i].gone()
+            } else {
+                badges[i].text = c.toString()
+                badges[i].visible()
+            }
+        }
+        container.visible()
+    }
+
+    /** 栏目标题加圆圈字标注: "字评" -> ⭕字 ⭕评 标题 */
+    private fun decorateKindTitle(title: String, chars: String): CharSequence {
+        if (chars.isEmpty()) return title
+        val sb = android.text.SpannableStringBuilder()
+        val size = 13.dpToPx()
+        val gap = 2.dpToPx()
+        chars.forEach { c ->
+            val start = sb.length
+            sb.append(c)
+            sb.setSpan(
+                io.legado.app.ui.widget.text.CircleBadgeSpan(
+                    c.toString(), BADGE_FILL, BADGE_STROKE, 0, size, gap
+                ),
+                start, sb.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+        }
+        sb.append(' ').append(title)
+        return sb
+    }
+
     private fun upKindList(flexbox: FlexboxLayout, sourceUrl: String, kinds: List<ExploreKind>) {
         if (kinds.isNotEmpty()) kotlin.runCatching {
             recyclerFlexbox(flexbox)
             flexbox.visible()
-            kinds.forEach { kind ->
+            //栏目标签标注这个栏目自己的排序能力: 进过就用实测, 没进过按规则猜(淡化)
+            val part = appDb.bookSourceDao.getBookSource(sourceUrl)?.let { src ->
+                io.legado.app.data.entities.BookSourcePart(
+                    bookSourceUrl = src.bookSourceUrl,
+                    bookSourceName = src.bookSourceName
+                )
+            }
+            //隐藏进过但一本都抓不到的栏目; 若全被判死则照旧全部显示(否则卡片变空, 无从恢复)
+            val indexed = kinds.withIndex().toList()
+            val alive = indexed.filter { (index, kind) ->
+                !io.legado.app.help.source.ExploreSortHelp.isDead(kind.url) &&
+                    !io.legado.app.help.source.ExploreSortHelp.importedDead(
+                        part, io.legado.app.help.source.ExploreSortHelp.kindKey(kind.title, index)
+                    )
+            }
+            val shown = alive.ifEmpty { indexed }
+            shown.forEach { (index, kind) ->
                 val tv = getFlexboxChild(flexbox)
                 flexbox.addView(tv)
-                tv.text = kind.title
+                val kindBadge = io.legado.app.help.source.ExploreSortHelp.kindBadge(
+                    part, io.legado.app.help.source.ExploreSortHelp.kindKey(kind.title, index), kind.url
+                )
+                tv.text = decorateKindTitle(kind.title, kindBadge.chars)
                 kind.style().apply(tv)
                 if (kind.url.isNullOrBlank()) {
                     tv.setOnClickListener(null)
@@ -189,5 +260,11 @@ class ExploreAdapter(context: Context, val callBack: CallBack) :
         fun toTop(source: BookSourcePart)
         fun deleteSource(source: BookSourcePart)
         fun searchBook(bookSource: BookSourcePart)
+    }
+
+    companion object {
+        //徽章配色: 半透明绿底+绿描边(与 bg_sort_badge.xml 一致)
+        private val BADGE_FILL = 0x334CAF50
+        private val BADGE_STROKE = 0x804CAF50.toInt()
     }
 }

@@ -23,7 +23,11 @@ import io.legado.app.utils.isAbsUrl
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Request
 import java.util.concurrent.TimeUnit
 import java.io.File
@@ -297,73 +301,103 @@ class BookSourceViewModel(application: Application) : BaseViewModel(application)
      * 一键测速: 测所有源(含禁用)的连接速度。
      * 可用 -> 启用并记录 respondTime; 不可用 -> 禁用并累计连续失败次数, 连续10次失败删除。
      * 完成后按响应速度排序(customOrder 重排, 界面手动排序即按速度从快到慢)。
-     * 加速: 2200+ 源不能一个一个来——
-     * 1. 高并发窗口(64路, 挂起IO不占线程)分批跑, 每批全完成立即下一批
-     * 2. 超时砍到 5s(死站5秒足够判定), 全程 callTimeout 兜底
-     * 3. 连接失败(DNS/SSL/拒绝)立即判死, 不重试
-     * 4. OkHttp 自带连接池复用: 同域名多源只握手一次(很多镜像站同 host)
+     * 加速: 2000+ 源——
+     * 0. 先去重: 同 bookSourceUrl 只保留 customOrder 最小的一个, 其余删除(重复源是测速浪费的大头)
+     * 1. 200 路滑窗(挂起IO型, 不占线程; 失败立即回填槽位, 不等整批)
+     * 2. URL 去重缓存: 同 URL 并发合并成一次请求, 结果共享
+     * 3. 超时 5s(死站5秒足够判定), 全程 callTimeout 兜底, 连接失败不重试
+     * 4. OkHttp 连接池: 同域名复用连接, 另加单 host 并发限 4 防目标站限流
      */
+    data class SpeedCheckResult(
+        val okCount: Int,
+        val disabledCount: Int,
+        val failCandidates: List<Pair<BookSource, Int>>
+    )
+
     fun checkSpeedAndCleanup(
         onProgress: (checked: Int, total: Int) -> Unit,
-        onResult: (ok: Int, disabled: Int, deleted: Int) -> Unit
+        onResult: (ok: Int, disabled: Int, failCandidates: List<Pair<BookSource, Int>>) -> Unit
     ) {
         execute {
+            //清上一轮测速的去重缓存: 不清则第二次测速全命中旧结果, 拿不到真实状态
+            speedCache.clear()
             val sources = appDb.bookSourceDao.all
-            val total = sources.size
+            //去重: 同 URL 只留 customOrder 最小的, 其余删掉(重复源是测速浪费的大头)
+            val dupGroup = sources.groupBy { it.bookSourceUrl }.filterValues { it.size > 1 }
+            val dupes = dupGroup.values.flatMap { group ->
+                val keep = group.minByOrNull { it.customOrder }!!
+                group.filter { it !== keep }
+            }
+            if (dupes.isNotEmpty()) {
+                appDb.bookSourceDao.delete(*dupes.toTypedArray())
+            }
+            //按引用过滤掉被删的(同 URL 的 keep 留下)
+            val sources2 = sources.filter { it !in dupes }
+            val total = sources2.size
             val checkedCount = java.util.concurrent.atomic.AtomicInteger(0)
             val results = java.util.Collections.synchronizedList(ArrayList<Pair<BookSource, Long?>>())
 
-            //高并发分批: 64 路/批(挂起IO型, 不受 IO 线程池 64 线程限制, OkHttp 异步调度)
-            val window = 64
+            //滑窗 200 路: 失败/超时立即回填槽位放下一个, 不等整批最慢的 5s 站
+            val window = 200
             var i = 0
-            while (i < sources.size) {
-                val batch = sources.subList(i, minOf(i + window, sources.size))
-                val jobs = batch.map { source ->
-                    async(Dispatchers.IO) {
-                        val ms = measureSourceMs(source.bookSourceUrl)
-                        results.add(source to ms)
-                        onProgress(checkedCount.incrementAndGet(), total)
-                        ms
+            val jobs = ArrayList<Deferred<Unit>>()
+            //全局兜底: 单个站最多 6s(await 超时), 整轮最多等 window*6s, 防任何意外死锁
+            withTimeoutOrNull(60_000L * sources2.size / window + 30_000L) {
+                while (i < sources2.size || jobs.isNotEmpty()) {
+                    while (jobs.size < window && i < sources2.size) {
+                        val source = sources2[i++]
+                        jobs.add(async(Dispatchers.IO) {
+                            val ms = measureSourceMsDedup(source.bookSourceUrl)
+                            if (ms != null) {
+                                //主站通: 再测发现页, 可用点亮绿点, 不可用关掉
+                                checkExploreUrl(source.exploreUrl)?.let { source.enabledExplore = it }
+                            } else {
+                                //主站死: 发现页必死, 直接关掉绿点(否则站点失效绿点还亮, 自相矛盾)
+                                source.enabledExplore = false
+                            }
+                            results.add(source to ms)
+                            onProgress(checkedCount.incrementAndGet(), total)
+                        })
                     }
+                    //等任意一个完成后立刻回填槽位
+                    select<Unit> {
+                        jobs.forEach { job -> job.onJoin { } }
+                    }
+                    jobs.removeAll { it.isCompleted }
                 }
-                //批内全完成才放下一批(失败立即返回, 不会拖整批)
-                jobs.forEach { runCatching { it.await() } }
-                i += window
             }
+            //兜底超时后强制收尾: 等所有未完成 job(最多再 6s), 然后取消
+            jobs.forEach { runCatching { withTimeoutOrNull(6000L) { it.await() } } }
+            jobs.forEach { it.cancel() }
 
             val done = results
 
             var okCount = 0
             var disabledCount = 0
-            var deletedCount = 0
             val toUpdate = arrayListOf<BookSource>()
-            val toDelete = arrayListOf<BookSource>()
+            //连续失败≥3 次的源, 收集起来让 UI 弹窗询问是否批量删除(不自动删)
+            val failCandidates = arrayListOf<Pair<BookSource, Int>>()
             for ((source, ms) in done) {
                 if (ms != null) {
                     okCount++
                     source.enabled = true
                     source.respondTime = ms
+                    CacheManager.delete("sourceFailCount_${source.bookSourceUrl}")
                     toUpdate.add(source)
                 } else {
                     val failKey = "sourceFailCount_${source.bookSourceUrl}"
                     val failCount = (CacheManager.getInt(failKey) ?: 0) + 1
-                    if (failCount >= 10) {
-                        CacheManager.delete(failKey)
-                        toDelete.add(source)
-                        deletedCount++
-                    } else {
-                        CacheManager.put(failKey, failCount)
-                        disabledCount++
-                        source.enabled = false
-                        toUpdate.add(source)
+                    CacheManager.put(failKey, failCount)
+                    disabledCount++
+                    source.enabled = false
+                    toUpdate.add(source)
+                    if (failCount >= 3) {
+                        failCandidates.add(source to failCount)
                     }
                 }
             }
             if (toUpdate.isNotEmpty()) {
                 appDb.bookSourceDao.update(*toUpdate.toTypedArray())
-            }
-            if (toDelete.isNotEmpty()) {
-                toDelete.forEach { appDb.bookSourceDao.delete(it.bookSourceUrl) }
             }
             // 重排 customOrder: 可用在前按响应时间升序(快→慢), 不可用在后
             val enabledSorted = toUpdate.filter { it.enabled }.sortedBy { it.respondTime }
@@ -380,15 +414,37 @@ class BookSourceViewModel(application: Application) : BaseViewModel(application)
                 )
             }
             appDb.bookSourceDao.upOrder(orders)
-            Triple(okCount, disabledCount, deletedCount)
-        }.onSuccess { (ok, disabled, deleted) ->
-            onResult(ok, disabled, deleted)
+            SpeedCheckResult(okCount, disabledCount, failCandidates)
+        }.onSuccess { (ok, disabled, fails) ->
+            onResult(ok, disabled, fails)
         }
     }
 
     /** 实测连接毫秒, 不可用返回 null。
      * 超时 5s: 死站 5 秒足够判定; 成功站几乎都在 3s 内。
-     * HEAD 失败再试一次 GET(部分站 HEAD 405)。 */
+     * HEAD 失败再试一次 GET(部分站 HEAD 405)。
+     * 去重: 同 URL 并发只发一次请求, 后到者共享结果(2000 源大量重复/镜像)。 */
+    private val speedCache = java.util.concurrent.ConcurrentHashMap<String, Deferred<Long?>>()
+    private suspend fun measureSourceMsDedup(url: String): Long? {
+        while (true) {
+            val existing = speedCache[url]
+            if (existing != null) {
+                //await 加超时: 防止共享的 deferred 卡在 OkHttp 内部无超时阶段(DNS 阻塞等)
+                return runCatching {
+                    withTimeout(6000L) { existing.await() }
+                }.getOrNull()
+            }
+            val deferred = CoroutineScope(Dispatchers.IO).async { measureSourceMs(url) }
+            if (speedCache.putIfAbsent(url, deferred) == null) {
+                return runCatching {
+                    withTimeout(6000L) { deferred.await() }
+                }.getOrNull()
+            }
+            //别人先插入了, 取消自己的重复请求, 共享结果
+            deferred.cancel()
+        }
+    }
+
     private suspend fun measureSourceMs(url: String): Long? {
         if (!url.isAbsUrl()) return null
         return try {
@@ -410,12 +466,30 @@ class BookSourceViewModel(application: Application) : BaseViewModel(application)
         }
     }
 
+    /** 检测发现页可用性: 提取 exploreUrl 第一个分类的 URL(去 {{}} 占位)测连通。
+     * 可用 true(点亮绿点), 不可用 false(关掉)。JS 规则/无法提取/无网络则保持原状返回 null。 */
+    private suspend fun checkExploreUrl(exploreUrl: String?): Boolean? {
+        if (exploreUrl.isNullOrBlank()) return null
+        //JS 规则解析重(需执行脚本), 测速场景跳过, 不动 enabledExplore
+        if (exploreUrl.startsWith("<js>", true) || exploreUrl.startsWith("@js:", true)) return null
+        //取第一条分类(格式 "标题::url", 多条用 | 或换行分隔)
+        val kind = exploreUrl.split("(&&|\n|\\|)".toRegex()).firstOrNull { it.isNotBlank() } ?: return null
+        val url = kind.substringAfter("::", "").trim()
+        if (!url.isAbsUrl()) return null
+        //去 {{page}} 等占位(替换成 1 仍是合法 URL)
+        val realUrl = url.replace(Regex("\\{\\{.*?\\}\\}"), "1")
+        return measureSourceMsDedup(realUrl) != null
+    }
+
     private val speedCheckClient by lazy {
         okhttp3.OkHttpClient.Builder()
             .connectTimeout(4, TimeUnit.SECONDS)
             .readTimeout(4, TimeUnit.SECONDS)
             .callTimeout(5, TimeUnit.SECONDS)
-            .connectionPool(okhttp3.ConnectionPool(64, 30, TimeUnit.SECONDS))
+            .connectionPool(okhttp3.ConnectionPool(256, 30, TimeUnit.SECONDS))
+            .dispatcher(
+                okhttp3.Dispatcher().apply { maxRequests = 256; maxRequestsPerHost = 4 }
+            )
             .retryOnConnectionFailure(false)
             .build()
     }

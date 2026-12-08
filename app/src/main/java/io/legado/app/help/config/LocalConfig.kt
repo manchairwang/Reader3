@@ -60,7 +60,7 @@ by appCtx.getSharedPreferences("local", Context.MODE_PRIVATE) {
         get() = isLastVersion(1, "ruleHelpVersion")
 
     val needUpHttpTTS: Boolean
-        get() = !isLastVersion(6, "httpTtsVersion")
+        get() = !isLastVersion(7, "httpTtsVersion")
 
     val needUpTxtTocRule: Boolean
         get() = !isLastVersion(3, "txtTocRuleVersion")
@@ -109,6 +109,13 @@ by appCtx.getSharedPreferences("local", Context.MODE_PRIVATE) {
         get() = getBoolean("bookInfoDeleteAlert", true)
         set(value) {
             putBoolean("bookInfoDeleteAlert", value)
+        }
+
+    //内置 Kokoro 在线朗读规则是否已补种(独立标记: 本地打包 versionCode 不涨, 靠版本号补不进来)
+    var kokoroTtsSeeded: Boolean
+        get() = getBoolean("kokoroTtsSeedV4", false)
+        set(value) {
+            putBoolean("kokoroTtsSeedV4", value)
         }
 
     var deleteBookOriginal: Boolean
