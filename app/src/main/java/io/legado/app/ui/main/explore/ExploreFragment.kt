@@ -25,6 +25,7 @@ import io.legado.app.lib.dialogs.alert
 import io.legado.app.lib.theme.primaryColor
 import io.legado.app.lib.theme.primaryTextColor
 import io.legado.app.help.source.ExploreAudit
+import io.legado.app.help.source.HotHitAudit
 import io.legado.app.utils.toastOnUi
 import io.legado.app.ui.book.explore.ExploreShowActivity
 import io.legado.app.ui.book.search.SearchActivity
@@ -95,6 +96,8 @@ class ExploreFragment() : VMBaseFragment<ExploreViewModel>(R.layout.fragment_exp
         super.onCompatCreateOptionsMenu(menu)
         menuInflater.inflate(R.menu.main_explore, menu)
         menu.add(Menu.NONE, MENU_AUDIT, Menu.NONE, "全库栏目体检")
+            .setShowAsAction(MenuItem.SHOW_AS_ACTION_NEVER)
+        menu.add(Menu.NONE, MENU_HOT, Menu.NONE, "热门书命中体检")
             .setShowAsAction(MenuItem.SHOW_AS_ACTION_NEVER)
         groupsMenu = menu.findItem(R.id.menu_group)?.subMenu
         upGroupsMenu()
@@ -201,6 +204,15 @@ class ExploreFragment() : VMBaseFragment<ExploreViewModel>(R.layout.fragment_exp
             startAudit()
             return
         }
+        if (item.itemId == MENU_HOT) {
+            if (HotHitAudit.running) {
+                toastOnUi("命中体检正在进行")
+            } else {
+                HotHitAudit.run()
+            }
+            showHotHitProgress()
+            return
+        }
         if (item.groupId == R.id.menu_group_text) {
             searchView.setQuery("group:${item.title}", true)
         }
@@ -256,8 +268,45 @@ class ExploreFragment() : VMBaseFragment<ExploreViewModel>(R.layout.fragment_exp
         }
     }
 
+    /**
+     * 热门书命中体检: 用 hot100.txt(外部文件目录) 里的书名逐站搜索, 结果写 hothit.json。
+     * 用来给"哪些站真能搜到热门书"打分, 不参与 UI 展示。
+     */
+    private fun showHotHitProgress() {
+        val dialog = androidx.appcompat.app.AlertDialog.Builder(requireContext())
+            .setTitle("热门书命中体检")
+            .setMessage("准备中…")
+            .setNeutralButton("后台运行") { d, _ -> d.dismiss() }
+            .setNegativeButton("停止") { _, _ -> HotHitAudit.cancel() }
+            .create()
+        dialog.show()
+        viewLifecycleOwner.lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                launch {
+                    HotHitAudit.progress.collect { p ->
+                        if (p != null && dialog.isShowing) {
+                            val msg = "${p.done}/${p.total}  有命中站点 ${p.hitSources}  ${p.current}"
+                            dialog.setMessage(msg)
+                            (dialog.findViewById<android.widget.TextView>(android.R.id.message))
+                                ?.text = msg
+                        }
+                    }
+                }
+                launch {
+                    HotHitAudit.finish.collect { p ->
+                        if (p == null) return@collect
+                        HotHitAudit.finish.value = null
+                        if (dialog.isShowing) dialog.dismiss()
+                        toastOnUi(p.current)
+                    }
+                }
+            }
+        }
+    }
+
     private companion object {
         const val MENU_AUDIT = 0x51F1
+        const val MENU_HOT = 0x51F2
     }
 
     override fun scrollTo(pos: Int) {

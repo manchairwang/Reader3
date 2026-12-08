@@ -2,7 +2,6 @@ package io.legado.app.help.source
 
 import io.legado.app.data.entities.BookSource
 import io.legado.app.data.entities.BookSourcePart
-import splitties.init.appCtx
 
 /**
  * 发现页排序能力标注(圆圈字 字/评)。
@@ -205,6 +204,7 @@ object ExploreSortHelp {
     private fun titleMapKey(sourceUrl: String) = "tk_${sourceUrl.hashCode()}"
 
     private fun sampleKey(sourceUrl: String) = "b_${sourceUrl.hashCode()}"
+
 
     /** 该源见过的书名样本(判命中率用), 没见过返回空 */
     fun samples(sourceUrl: String): List<String> = runCatching {
