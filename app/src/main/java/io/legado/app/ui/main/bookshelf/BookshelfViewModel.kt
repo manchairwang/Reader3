@@ -2,10 +2,12 @@ package io.legado.app.ui.main.bookshelf
 
 import android.app.Application
 import androidx.lifecycle.MutableLiveData
+import com.google.gson.JsonObject
 import com.google.gson.stream.JsonWriter
 import io.legado.app.R
 import io.legado.app.base.BaseViewModel
 import io.legado.app.constant.AppLog
+import io.legado.app.constant.BookType
 import io.legado.app.data.appDb
 import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookSourcePart
@@ -110,10 +112,23 @@ class BookshelfViewModel(application: Application) : BaseViewModel(application) 
                     writer.setIndent("  ")
                     writer.beginArray()
                     books.forEach {
-                        val bookMap = hashMapOf<String, String?>()
-                        bookMap["name"] = it.name
-                        bookMap["author"] = it.author
-                        bookMap["intro"] = it.getDisplayIntro()
+                        //字段与"导入书单"对齐: name/author 是老格式唯一能用的键(导入靠它们全库搜书),
+                        //其余字段让导入能直接建库, 不重搜——重搜会丢书源和进度, 小众书还搜不到
+                        val bookMap = linkedMapOf<String, Any?>(
+                            "name" to it.name,
+                            "author" to it.author,
+                            "intro" to it.getDisplayIntro(),
+                            "bookUrl" to it.bookUrl,
+                            "origin" to it.origin,
+                            "originName" to it.originName,
+                            "type" to it.type,
+                            "latestChapterTitle" to it.latestChapterTitle,
+                            "totalChapterNum" to it.totalChapterNum,
+                            "durChapterIndex" to it.durChapterIndex,
+                            "durChapterTitle" to it.durChapterTitle,
+                            "durChapterPos" to it.durChapterPos,
+                            "wordCount" to it.wordCount,
+                        )
                         GSON.toJson(bookMap, bookMap::class.java, writer)
                     }
                     writer.endArray()
@@ -157,12 +172,34 @@ class BookshelfViewModel(application: Application) : BaseViewModel(application) 
         execute {
             val bookSourceParts = appDb.bookSourceDao.allEnabledPart
             val semaphore = Semaphore(AppConfig.threadCount)
-            GSON.fromJsonArray<Map<String, String?>>(json).getOrThrow().forEach { bookInfo ->
-                val name = bookInfo["name"] ?: ""
-                val author = bookInfo["author"] ?: ""
+            GSON.fromJsonArray<JsonObject>(json).getOrThrow().forEach { bookInfo ->
+                val name = bookInfo.get("name")?.asString ?: ""
+                val author = bookInfo.get("author")?.asString ?: ""
                 if (name.isEmpty() || appDb.bookDao.has(name, author)) {
                     return@forEach
                 }
+                val bookUrl = bookInfo.get("bookUrl")?.asString ?: ""
+                val origin = bookInfo.get("origin")?.asString ?: ""
+                if (bookUrl.isNotBlank() && origin.isNotBlank()) {
+                    //自导出格式: 带书源和进度, 直接建库
+                    Book(bookUrl = bookUrl, name = name, author = author).apply {
+                        this.origin = origin
+                        originName = bookInfo.get("originName")?.asString ?: ""
+                        type = bookInfo.get("type")?.asInt ?: BookType.text
+                        intro = bookInfo.get("intro")?.asString
+                        latestChapterTitle = bookInfo.get("latestChapterTitle")?.asString
+                        totalChapterNum = bookInfo.get("totalChapterNum")?.asInt ?: 0
+                        durChapterIndex = bookInfo.get("durChapterIndex")?.asInt ?: 0
+                        durChapterTitle = bookInfo.get("durChapterTitle")?.asString
+                        durChapterPos = bookInfo.get("durChapterPos")?.asInt ?: 0
+                        wordCount = bookInfo.get("wordCount")?.asString
+                        if (groupId > 0) {
+                            group = groupId
+                        }
+                    }.save()
+                    return@forEach
+                }
+                //老格式/外部书单: 只有书名作者, 只能全库搜
                 semaphore.withPermit {
                     WebBook.preciseSearch(
                         this, bookSourceParts, name, author,

@@ -2,6 +2,7 @@ package io.legado.app.help.source
 
 import io.legado.app.data.entities.BookSource
 import io.legado.app.data.entities.BookSourcePart
+import splitties.init.appCtx
 
 /**
  * 发现页排序能力标注(圆圈字 字/评)。
