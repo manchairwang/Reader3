@@ -134,8 +134,15 @@ object PicGenManager {
         scope.launch {
             while (true) {
                 kotlinx.coroutines.delay(10_000L)
-                if (!PicGenConfig.windowShow) continue
-                prefetchPass()
+                //兜住单轮异常: 调度循环静默死掉 = 之后不再预取, 就绪率永久 0 且无迹象
+                try {
+                    if (!PicGenConfig.windowShow) continue
+                    prefetchPass()
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    LogUtils.d(TAG, "预取循环异常: ${e.message}")
+                }
             }
         }
     }
@@ -894,6 +901,10 @@ object PicGenManager {
     @Volatile var knobFill = 1                          //0/1 空闲容量填充更远页
     @Volatile var knobBackoffSec = 60                   //20..120 失败退避(秒)
 
+    // ---- 自修复状态: 连续多页 0 就绪时临时加大视界/并发, 回升后自动撤销 ----
+    @Volatile private var starveBoost = 0
+    @Volatile private var lastStarveAt = 0L
+
     /** 当前旋钮值快照(调试日志+LLM 输入用) */
     fun knobs(): String = "maxConcurrent=$knobMaxConcurrent horizonPad=$knobHorizonPad fill=$knobFill backoffSec=$knobBackoffSec"
 
@@ -1096,20 +1107,51 @@ object PicGenManager {
         }
     }
 
+    private const val EVO_POLL_MS = 15_000L       //进化循环小步轮询间隔
+    private const val EVO_INTERVAL_MS = 180_000L  //进化一轮的实际间隔(3 分钟)
+
     private fun startEvolutionLoop() {
+        LogUtils.d(TAG, "进化循环: 已启动(每3分钟一轮)")
         scope.launch {
+            //用 15s 小步累加代替一次 delay(180s): 实测在部分机型上单个长 delay 的续体
+            //迟迟不恢复(20s 能准点跑, 180s 十分钟都不 tick), 累加式不受影响
+            var waitedMs = 0L
             while (true) {
-                kotlinx.coroutines.delay(3 * 60_000L)
-                if (!PicGenConfig.windowShow) continue
-                evoSnapshot()
-                if (readyScoresCount() < 5) continue  //样本不足不调
-                try { evolveStep() } catch (e: Exception) { /* 进化失败不影响阅读 */ }
-                saveStats()
+                kotlinx.coroutines.delay(EVO_POLL_MS)
+                waitedMs += EVO_POLL_MS
+                if (waitedMs < EVO_INTERVAL_MS) continue
+                waitedMs = 0L
+                //整轮兜住: 统计/进化任一环抛异常都会让这个 while 协程静默死掉 →
+                //之后再也 不调参、不写日志(自改进停摆, 且日志里看不出原因)
+                try {
+                    if (!PicGenConfig.windowShow) {
+                        LogUtils.d(TAG, "进化tick: 图片窗已关, 跳过")
+                        continue
+                    }
+                    LogUtils.d(
+                        TAG, "进化tick: 就绪率=${avgReadyRate()}% 样本=${readyScoresCount()} " +
+                            "视界=${prefetchHorizon()}页 自修复+${starveBoost}页"
+                    )
+                    evoSnapshot()
+                    if (readyScoresCount() < 5) continue  //样本不足不调
+                    evolveStep()
+                    saveStats()
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    LogUtils.d(TAG, "进化循环异常: ${e.message}")
+                    evoLog("进化循环异常: ${e.message}")
+                }
             }
         }
     }
 
     private fun readyScoresCount(): Int = synchronized(readyScores) { readyScores.size }
+
+    /** 最近 20 页得分分布: 100/50/25/0 各几页(判断是"没生成"还是"生成晚") */
+    private fun scoreHistogram(): String = synchronized(readyScores) {
+        listOf(100f, 50f, 25f, 0f).joinToString("/") { s -> readyScores.count { it == s }.toString() }
+    }
 
     // ---- 进化日志: 运行数据+LLM 咨询结果持久化, 供外部工具(adb)读取分析 ----
     //写在 external files dir(adb 可直接 pull): /sdcard/Android/data/io.legado.app.debug/files/picgen_evolution.log
@@ -1147,6 +1189,7 @@ object PicGenManager {
         evoLog(
             "统计: 就绪率=$rate%(${readyScoresCount()}样本) R=${avgReadMs() / 1000}s/页 G=${avgGenTimeMs() / 1000}s/张 " +
                 "视界=${prefetchHorizon()}页 旋钮[${knobs()}] size=$dynamicSizePx\n" +
+                "  得分[100/50/25/0]=${scoreHistogram()} 队列[${queueStats()}] 自修复+${starveBoost}页\n" +
                 "  模型耗时: $models\n" +
                 "  失败页: ${lastFailAt.size}个($fails)"
         )
@@ -1185,6 +1228,31 @@ object PicGenManager {
         scoreKey = currentKey
         scoreReadyAtShow = currentKey != null && isReady(currentKey)
         scoreShownAt = if (scoreReadyAtShow) System.currentTimeMillis() else 0L
+        selfRepairAfterSettle()
+    }
+
+    /**
+     * 自修复: 连续 5 页 0 就绪 → 视界 +4 页、并发拉满、开容量填充, 并立刻补一轮调度;
+     * 就绪率回升(近 4 页里 2 页 ≥50)自动撤销。原来的进化控制器 3 分钟才调一次,
+     * 慢渠道下读者前 20 页全 0 而参数还没变——这里按页反馈, 一轮内就介入。
+     */
+    private fun selfRepairAfterSettle() {
+        val rates = synchronized(readyScores) { readyScores.toList() }
+        if (rates.size < 5) return
+        val now = System.currentTimeMillis()
+        if (starveBoost == 0 && rates.takeLast(5).all { it <= 0f } && now - lastStarveAt > 60_000L) {
+            starveBoost = 4
+            lastStarveAt = now
+            applyKnobs(MAX_CONCURRENT, knobHorizonPad, 1, knobBackoffSec)
+            evoLog(
+                "自修复: 连续5页就绪0% → 视界+4页(${prefetchHorizon()}页)/并发$knobMaxConcurrent/填充开; " +
+                    "队列[${queueStats()}] G=${avgGenTimeMs() / 1000}s R=${avgReadMs() / 1000}s"
+            )
+            scope.launch { prefetchPass() }
+        } else if (starveBoost > 0 && rates.takeLast(4).count { it >= 50f } >= 2) {
+            starveBoost = 0
+            evoLog("自修复恢复: 就绪率回升${avgReadyRate()}%, 视界回落${prefetchHorizon()}页")
+        }
     }
 
     /** 图片就绪回调时调用: 记录当前页图片出现时刻 */
@@ -1208,15 +1276,36 @@ object PicGenManager {
     private const val DEFAULT_READ_MS = 8_000L
     private const val DEFAULT_GEN_MS = 30_000L
 
-    /** 预取视界(页数): 步长+pad(旋钮), 随 R/G 实时变化, 封顶 20 */
+    /** 预取视界(页数): 步长+pad(旋钮)+自修复加成, 随 R/G 实时变化, 封顶 24 */
     fun prefetchHorizon(): Int {
         val stride = sparseStride()
-        return (stride + knobHorizonPad).coerceIn(6, 20)
+        //自修复期额外加 4 页: 连续 0 就绪说明生图入场太晚(单调大 G 时), 先把视界撑开
+        return (stride + knobHorizonPad + starveBoost).coerceIn(6, 24)
+    }
+
+    /** 队列诊断: 任务集里 已就绪/在途/退避 分布, 用来解释就绪率(进化日志) */
+    fun queueStats(): String {
+        val now = System.currentTimeMillis()
+        val pages = lastPages
+        val ready = pages.count { isReady(it.first) }
+        val backoff = pages.count { now - (lastFailAt[it.first] ?: 0L) < knobBackoffSec * 1000L }
+        return "pages=${pages.size} ready=$ready jobs=${jobs.size}/$knobMaxConcurrent backoff=$backoff"
     }
 
     //上一轮可见页 key: 翻页时上一轮的在途任务保留至完成(翻回时直接命中缓存, 不重头生成)
     @Volatile
     private var prevVisibleKeys: Set<String> = emptySet()
+
+    //自修复: 换书时清空 20 页就绪率窗口/自修复状态(由 ReadBookViewModel 在真正换书时调用)
+    fun resetReadyScores(reason: String) {
+        synchronized(readyScores) { readyScores.clear() }
+        scoreKey = null
+        scoreShownAt = 0L
+        scoreReadyAtShow = false
+        starveBoost = 0
+        lastStarveAt = 0L
+        evoLog("就绪率窗口清零($reason)")
+    }
 
     fun onVisiblePagesChanged(pages: List<Pair<String, String>>) {
         if (!PicGenConfig.windowShow) return
@@ -1305,8 +1394,9 @@ object PicGenManager {
                 if (jobs.containsKey(key)) continue
                 if (now - (lastFailAt[key] ?: 0L) < (lastFailBackoff[key] ?: knobBackoffSec * 1000L)) continue
                 if (active >= knobMaxConcurrent - 1) break
-                //近页(i<=3)无条件填充: 读者马上要看, 迟到也比不排强(原按截止过滤, 快速阅读时全不排)
-                if (i <= 3 || deadlineOk(i, active)) continue  //满足截止的已在第二优先级排过
+                //第二优先级排过的(截止内)跳过; 近页(i<=3)无条件填充——读者马上要看,
+                //迟到也比不排强(原写法把近页也 continue 掉, 第 2/3 页永远不生成 → 就绪必 0)
+                if (i > 3 && deadlineOk(i, active)) continue
                 genFor(key, text); active++; scheduled++; skipped++
             }
         }
@@ -1450,7 +1540,11 @@ object PicGenManager {
                 modelSampleAt[k] = 0L
             }
             obj.getAsJsonArray("reads")?.forEach { e -> if (!e.isJsonNull) recordPageRead(e.asLong) }
-            LogUtils.d(TAG, "统计恢复: 模型${modelTimes.size}组(阅读${readTimes.size}样本, 全部标记过期待试探)")
+            //自改进跨重启: 上一轮进化好的旋钮直接恢复, 否则每次启动都从默认值重新震荡
+            obj.get("knobs")?.asString?.split(",")?.mapNotNull { it.toIntOrNull() }
+                ?.takeIf { it.size == 4 }
+                ?.let { applyKnobs(it[0], it[1], it[2], it[3]) }
+            LogUtils.d(TAG, "统计恢复: 模型${modelTimes.size}组(阅读${readTimes.size}样本, 全部标记过期待试探) 旋钮[${knobs()}]")
         } catch (e: Exception) {
             //坏档直接弃用
         }
@@ -1469,6 +1563,7 @@ object PicGenManager {
             val root = JsonObject()
             root.add("models", models)
             root.add("reads", reads)
+            root.addProperty("knobs", "$knobMaxConcurrent,$knobHorizonPad,$knobFill,$knobBackoffSec")
             statsFile.writeText(root.toString())
         } catch (e: Exception) {
             //写失败不影响功能
@@ -2646,6 +2741,25 @@ object PicGenManager {
         try { file.delete() } catch (e: Exception) { /* 删不掉无妨 */ }
         LogUtils.d(TAG, "缓存图损坏已删: $cacheKey")
         return null
+    }
+
+    /**
+     * 自修复: 排版位移容错命中后, 把老 key 的缓存图认领为当前页 key。
+     * 不认领的话: 同一页下一轮预取仍会重新生图(算力白烧), 就绪率结算也永远 0。
+     * 内存立即生效, 磁盘拷贝扔后台(1MB 级, 不占主线程); 已存在就不覆盖。
+     */
+    fun adoptCache(newKey: String, fromKey: String) {
+        if (newKey == fromKey) return
+        val dst = File(cacheDir, "$newKey.png")
+        if (dst.exists()) return
+        memCache.get(fromKey)?.let { memCache.put(newKey, it) }
+        genInfoCache[fromKey]?.let { genInfoCache.putIfAbsent(newKey, it) }
+        val src = File(cacheDir, "$fromKey.png")
+        if (!src.exists()) return
+        scope.launch {
+            runCatching { src.copyTo(dst, overwrite = false) }
+                .onSuccess { LogUtils.d(TAG, "自修复: 位移缓存认领 $fromKey → $newKey") }
+        }
     }
 
     /** 生图任务表占用数量（预读放量用） */

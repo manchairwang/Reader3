@@ -1259,24 +1259,37 @@ class ReadBookActivity : BaseReadBookActivity(),
             val curPage = factory.curPage
             if (curPage.isMsgPage || curPage.text.isBlank()) return
             pages.add(stableKey(curPage) to curPage.text)
-            if (PicGenConfig.prefetchWholeBook) {
-                //全书预读：当前章剩余真实分页全部取来（curPage 每页 index 递增，页已布局即有效）
-                val ch = readView.currentChapter
-                val pageIndex = ReadBook.durPageIndex
-                if (ch != null && pageIndex >= 0 && pageIndex < ch.pageSize) {
-                    //视界实时推导(阅读速度/生图速度): 预取窗口随之动态伸缩
-                    val window = PicGenManager.prefetchHorizon()
-                    val end = minOf(ch.pageSize, pageIndex + 1 + window)
-                    var i = pageIndex + 1
-                    while (i < end && pages.size < PREFETCH_CAP) {
-                        ch.getPage(i)?.let { p ->
+            //视界始终生效: 任务集 = 当前页 + 后面 horizon 页。原实现把动态视界藏在
+            //"全书预读"开关里, 默认关 → 任务集只有 3 页, 生图最多提前 1~2 页入场,
+            //G>R 时(常态)读者到达时图必然没生成完 → 就绪率长期 0。
+            //全书预读=把当前章剩余页全排(封顶 PREFETCH_CAP), 与视界互不冲突。
+            val target = if (PicGenConfig.prefetchWholeBook) PREFETCH_CAP
+            else PicGenManager.prefetchHorizon().coerceAtLeast(MIN_PREFETCH)
+            val ch = readView.currentChapter
+            val pageIndex = ReadBook.durPageIndex
+            if (ch != null && pageIndex >= 0 && pageIndex < ch.pageSize) {
+                var i = pageIndex + 1
+                while (i < ch.pageSize && pages.size < target) {
+                    ch.getPage(i)?.let { p ->
+                        if (p.text.isNotBlank()) pages.add(stableKey(p) to p.text)
+                    }
+                    i++
+                }
+            }
+            //跨章补齐: 章末视界不够时把下一章前几页排进任务集, 换章不从零等图。
+            //nextChapter 未预加载时为 null, 退回工厂单页预读(下面兜底)
+            if (pages.size < target) {
+                readView.nextChapter?.let { nc ->
+                    var j = 0
+                    while (j < nc.pageSize && pages.size < target) {
+                        nc.getPage(j)?.let { p ->
                             if (p.text.isNotBlank()) pages.add(stableKey(p) to p.text)
                         }
-                        i++
+                        j++
                     }
                 }
-            } else {
-                //预读：当前章后 3 页；跨章取下一章首页（用各自页起始位置做 key）
+            }
+            if (pages.size <= 1) {
                 val next = factory.nextPage
                 if (next.text.isNotBlank()) pages.add(stableKey(next) to next.text)
                 val nextPlus = factory.nextPlusPage
@@ -1354,7 +1367,9 @@ class ReadBookActivity : BaseReadBookActivity(),
                         if (key != currentPicKey || hasImage()) return@launch
                         PicGenManager.cachedBitmap(alt)?.let {
                             LogUtils.d("PicGen", "位移容错显示 $alt (当前 $key)")
-                            PicGenManager.onImageShown(alt)
+                            //自修复: 认领为当前 key, 否则同页下一轮预取还重新生图, 就绪率也永远记 0
+                            PicGenManager.adoptCache(key, alt)
+                            PicGenManager.onImageShown(key)
                             setBitmap(it)
                             showInfo(PicGenManager.infoFor(alt))
                         }
@@ -2036,6 +2051,8 @@ class ReadBookActivity : BaseReadBookActivity(),
         const val RESULT_DELETED = 100
         //全书预读单次上限：一次触发最多追加这么多页，避免打爆并发与内存
         private const val PREFETCH_CAP = 40
+        //最小预取页数：读速/生图速度还没样本时也至少提前 3 页排队
+        private const val MIN_PREFETCH = 3
     private const val AHEAD_LIMIT = 3   //最多提前生成当前页后面 3 页
     }
 

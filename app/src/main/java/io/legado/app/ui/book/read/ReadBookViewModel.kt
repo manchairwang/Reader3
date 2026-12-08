@@ -24,6 +24,7 @@ import io.legado.app.help.book.removeType
 import io.legado.app.help.book.simulatedTotalChapterNum
 import io.legado.app.help.config.AppConfig
 import io.legado.app.help.coroutine.Coroutine
+import io.legado.app.help.picgen.PicGenManager
 import io.legado.app.model.ImageProvider
 import io.legado.app.model.ReadAloud
 import io.legado.app.model.ReadBook
@@ -111,6 +112,8 @@ class ReadBookViewModel(application: Application) : BaseViewModel(application) {
             ReadBook.upData(book)
         } else {
             ReadBook.resetData(book)
+            //换书: 清空生图就绪率窗口/自修复状态, 否则新书头 20 页顶着上一本的 0%/82% 显示
+            PicGenManager.resetReadyScores("换书")
         }
         isInitFinish = true
         if (!book.isLocal && book.tocUrl.isEmpty() && !loadBookInfo(book)) {
