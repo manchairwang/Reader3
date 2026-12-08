@@ -1357,7 +1357,10 @@ class ReadBookActivity : BaseReadBookActivity(),
                 }
             }
             postDelayed(picRecheckRunnable, 3000L)
-            //排版位移容错: 页边界变了导致 key 对不上, 但同章有图 → 按文字相似度取一张
+            //排版位移容错: 仅当同章缓存里存在与当前页文字近乎相同的图时临时顶上
+            //(页边界随字号/行距挪动导致 key 对不上)。只做展示:
+            //绝不 adopt 成本页缓存——否则本页被判"已就绪", 不再重新生图,
+            //相邻页依次照抄同一张图(用户实测: 连续几页同一张图且不生图)
             if (chapterIndex >= 0 && pageText.isNotBlank()) {
                 lifecycleScope.launch {
                     //整段兜住: 查库/读章节/解码图任一抛异常都不该崩阅读界面
@@ -1366,10 +1369,7 @@ class ReadBookActivity : BaseReadBookActivity(),
                             ?: return@launch
                         if (key != currentPicKey || hasImage()) return@launch
                         PicGenManager.cachedBitmap(alt)?.let {
-                            LogUtils.d("PicGen", "位移容错显示 $alt (当前 $key)")
-                            //自修复: 认领为当前 key, 否则同页下一轮预取还重新生图, 就绪率也永远记 0
-                            PicGenManager.adoptCache(key, alt)
-                            PicGenManager.onImageShown(key)
+                            LogUtils.d("PicGen", "位移容错临时展示 $alt (当前 $key, 仍会重新生图)")
                             setBitmap(it)
                             showInfo(PicGenManager.infoFor(alt))
                         }

@@ -2743,32 +2743,17 @@ object PicGenManager {
         return null
     }
 
-    /**
-     * 自修复: 排版位移容错命中后, 把老 key 的缓存图认领为当前页 key。
-     * 不认领的话: 同一页下一轮预取仍会重新生图(算力白烧), 就绪率结算也永远 0。
-     * 内存立即生效, 磁盘拷贝扔后台(1MB 级, 不占主线程); 已存在就不覆盖。
-     */
-    fun adoptCache(newKey: String, fromKey: String) {
-        if (newKey == fromKey) return
-        val dst = File(cacheDir, "$newKey.png")
-        if (dst.exists()) return
-        memCache.get(fromKey)?.let { memCache.put(newKey, it) }
-        genInfoCache[fromKey]?.let { genInfoCache.putIfAbsent(newKey, it) }
-        val src = File(cacheDir, "$fromKey.png")
-        if (!src.exists()) return
-        scope.launch {
-            runCatching { src.copyTo(dst, overwrite = false) }
-                .onSuccess { LogUtils.d(TAG, "自修复: 位移缓存认领 $fromKey → $newKey") }
-        }
-    }
-
     /** 生图任务表占用数量（预读放量用） */
     fun isBusy(threshold: Int): Boolean = jobs.size >= threshold
 
     /**
-     * 排版位移容错: 精确 key 未命中时, 在同章缓存里找文字最相似的图。
-     * key 是"章号+页首字符偏移", 字体/行距/窗口宽度任何变化都会挪动页边界,
-     * 老缓存全部对不上号——缓存里明明有图, 窗口却空白(用户实测)。
+     * 排版位移容错: 精确 key 未命中时, 在同章缓存里找"同一页文字"的图。
+     * key 是"章号+页首字符偏移", 字号/行距/窗口宽度变化会挪动页边界,
+     * 老缓存对不上号——缓存里有图窗口却空白(用户实测)。
+     *
+     * 只返回**近乎同文**的图(阈值 0.90), 且只用于临时展示, 不写本页缓存:
+     * 相似度低到相邻页也能过 (旧阈值 0.35) 时, 邻页的图会被当成本页的图"认领",
+     * 本页因此被判定已就绪而不再生图 —— 表现就是连续几页同一张图。
      */
     suspend fun findSimilarCachedKey(chapterIndex: Int, pageText: String): String? =
         withContext(Dispatchers.IO) {
@@ -2783,11 +2768,12 @@ object PicGenManager {
             val target = triGrams(pageText)
             if (target.isEmpty()) return@withContext null
             var bestKey: String? = null
-            var bestScore = 0.35
+            var bestScore = 0.90
+            val window = pageText.length + 80
             for (f in cands) {
                 val pos = f.removePrefix(prefix).removeSuffix(".png").toIntOrNull() ?: continue
                 if (pos >= content.length) continue
-                val seg = content.substring(pos, minOf(content.length, pos + pageText.length + 200))
+                val seg = content.substring(pos, minOf(content.length, pos + window))
                 val score = jaccard(target, triGrams(seg))
                 if (score > bestScore) {
                     bestScore = score
