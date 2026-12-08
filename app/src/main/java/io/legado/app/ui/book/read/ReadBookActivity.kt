@@ -244,6 +244,10 @@ class ReadBookActivity : BaseReadBookActivity(),
     private var bookChanged = false
     private var pageChanged = false
     private var lastPageChangeAt = 0L
+    /** 最近一次上屏的图片 key(横竖屏切换后用它续显) */
+    private var lastShownPicKey: String? = null
+    /** 横竖屏切换时记下的旧 key, 被新排版的第一张图消费掉即清空 */
+    private var rotationFallbackKey: String? = null
     private val handler by lazy { buildMainHandler() }
     private val screenOffRunnable by lazy { Runnable { keepScreenOn(false) } }
     private val executor = ReadBook.executor
@@ -329,6 +333,9 @@ class ReadBookActivity : BaseReadBookActivity(),
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        //横竖屏切换会重排版: 页首偏移全变 → stableKey 全变 → 整章图被判 MISS 重新生成。
+        //记下切换前显示的 key, 新排版下同章首张图直接续显并认领(见 showPicForKey)
+        rotationFallbackKey = lastShownPicKey
         upSystemUiVisibility()
         binding.readView.upStatusBar()
         upPicWindowLayout()
@@ -1118,6 +1125,7 @@ class ReadBookActivity : BaseReadBookActivity(),
                 //就绪率统计: 记录图片出现时刻
                 PicGenManager.onImageShown(key)
                 if (key == currentPicKey) {
+                    lastShownPicKey = key
                     picWindow.setBitmap(bitmap)
                     picWindow.showInfo(PicGenManager.infoFor(key))
                 }
@@ -1332,9 +1340,26 @@ class ReadBookActivity : BaseReadBookActivity(),
             //就绪率统计: 缓存命中即"出现"
             LogUtils.d("PicGen", "showPicForKey HIT key=$key ${it.width}x${it.height}")
             PicGenManager.onImageShown(key)
+            lastShownPicKey = key
             setBitmap(it)
             showInfo(PicGenManager.infoFor(key))
         } ?: run {
+            //横竖屏续显: 旋转只改分页不改阅读位置, 切换前那张图直接认领成本页缓存,
+            //否则竖版排出的整章图在横版全部判 MISS 重新生成(反之亦然)
+            rotationFallbackKey?.let { fb ->
+                rotationFallbackKey = null
+                val ok = fb.startsWith("c$chapterIndex@") && keyPositionNear(fb, key)
+                val fallback = if (ok) PicGenManager.cachedBitmap(fb) else null
+                if (fallback != null) {
+                    PicGenManager.adoptCache(key, fb)
+                    PicGenManager.onImageShown(key)
+                    LogUtils.d("PicGen", "横竖屏续显 $fb → $key")
+                    lastShownPicKey = key
+                    setBitmap(fallback)
+                    showInfo(PicGenManager.infoFor(fb))
+                    return@run
+                }
+            }
             LogUtils.d("PicGen", "showPicForKey MISS key=$key")
             showLoading(key)
             removeCallbacks(picRecheckRunnable)
@@ -1346,6 +1371,7 @@ class ReadBookActivity : BaseReadBookActivity(),
                 if (bmp != null) {
                     runCatching {
                         PicGenManager.onImageShown(key)
+                        lastShownPicKey = key
                         setBitmap(bmp)
                         showInfo(PicGenManager.infoFor(key))
                     }
@@ -1372,6 +1398,8 @@ class ReadBookActivity : BaseReadBookActivity(),
                             LogUtils.d("PicGen", "位移容错临时展示 $alt (当前 $key, 仍会重新生图)")
                             setBitmap(it)
                             showInfo(PicGenManager.infoFor(alt))
+                            //注意: 不取消本页在途生图任务——容错图只是临时顶上,
+                            //真图完成后 onImageReady 会用正确的 key 覆盖显示
                         }
                     }.onFailure {
                         LogUtils.e("PicGen", "位移容错失败: ${it.message}")
@@ -1388,6 +1416,16 @@ class ReadBookActivity : BaseReadBookActivity(),
         val chIdx = page.chapterIndex
         val pos = if (page.lineSize > 0) page.chapterPosition else ReadBook.durChapterPos
         return "c$chIdx@p$pos"
+    }
+
+    /**
+     * 两个图片 key 的阅读位置是否接近(横竖屏重排版后页首偏移会挪动,
+     * 超过一屏文字量就说明不是同一处, 不能续显)
+     */
+    private fun keyPositionNear(a: String, b: String, tolerance: Int = 1500): Boolean {
+        val pa = a.substringAfterLast("@p", "").toIntOrNull() ?: return false
+        val pb = b.substringAfterLast("@p", "").toIntOrNull() ?: return false
+        return kotlin.math.abs(pa - pb) <= tolerance
     }
 
     /**

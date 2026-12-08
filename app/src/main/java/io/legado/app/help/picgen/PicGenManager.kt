@@ -2747,6 +2747,28 @@ object PicGenManager {
     fun isBusy(threshold: Int): Boolean = jobs.size >= threshold
 
     /**
+     * 横竖屏续显: 把切换前那张图认领为当前页 key。
+     *
+     * 和"位移容错"不同, 这里**故意**写缓存: 旋转只改了分页, 阅读位置没变,
+     * 老图就是这页该有的图。不认领的话竖版整页图在横版全判 MISS 重新生成
+     * (57 张图白烧), 用户看到的就是"切个方向又开始生图"。
+     * 内存立即生效, 磁盘拷贝扔后台。
+     */
+    fun adoptCache(newKey: String, fromKey: String) {
+        if (newKey == fromKey) return
+        val dst = File(cacheDir, "$newKey.png")
+        if (dst.exists()) return
+        memCache.get(fromKey)?.let { memCache.put(newKey, it) }
+        genInfoCache[fromKey]?.let { genInfoCache.putIfAbsent(newKey, it) }
+        val src = File(cacheDir, "$fromKey.png")
+        if (!src.exists()) return
+        scope.launch {
+            runCatching { src.copyTo(dst, overwrite = false) }
+                .onSuccess { LogUtils.d(TAG, "横竖屏续显 $fromKey → $newKey") }
+        }
+    }
+
+    /**
      * 排版位移容错: 精确 key 未命中时, 在同章缓存里找"同一页文字"的图。
      * key 是"章号+页首字符偏移", 字号/行距/窗口宽度变化会挪动页边界,
      * 老缓存对不上号——缓存里有图窗口却空白(用户实测)。
