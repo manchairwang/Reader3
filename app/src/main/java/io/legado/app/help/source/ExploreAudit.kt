@@ -206,6 +206,9 @@ object ExploreAudit {
                         }
                     }
                 }
+                //自愈: 体检结论回写发现开关。原"一键测速"会把慢站的 enabledExplore 关掉
+                //且没有恢复路径(发现页从此消失), 这里只做"实测有书就点亮", 绝不主动关
+                runCatching { healExploreEnabled(allJobs) }
             }
             val p = Progress(
                 done.get(), total, dead.get(), failed.get(),
@@ -216,5 +219,28 @@ object ExploreAudit {
         } finally {
             running = false
         }
+    }
+
+    /**
+     * 体检结论自愈发现开关: 只要有栏目实测返回过书, 就把 enabledExplore 点亮。
+     * 只向上不向下 —— 测速误关的源靠这里恢复, 而"关"仍由用户手动决定。
+     * 判据用 observed(kind.url)(url 键), 老数据只有标题键也能用 isDead 排除。
+     */
+    private suspend fun healExploreEnabled(
+        allJobs: List<Pair<BookSource, List<Pair<Int, ExploreKind>>>>
+    ) {
+        val toEnable = ArrayList<BookSource>()
+        allJobs.forEach { (src, kinds) ->
+            if (src.enabledExplore) return@forEach
+            val alive = kinds.any { (_, kind) ->
+                val url = kind.url ?: return@any false
+                val chars = ExploreSortHelp.observed(url) ?: return@any false
+                chars.isNotEmpty() || !ExploreSortHelp.isDead(url)
+            }
+            if (alive) toEnable.add(src)
+        }
+        if (toEnable.isEmpty()) return
+        toEnable.forEach { it.enabledExplore = true }
+        appDb.bookSourceDao.update(*toEnable.toTypedArray())
     }
 }

@@ -348,12 +348,12 @@ class BookSourceViewModel(application: Application) : BaseViewModel(application)
                         val source = sources2[i++]
                         jobs.add(async(Dispatchers.IO) {
                             val ms = measureSourceMsDedup(source.bookSourceUrl)
+                            //主站测速结果不再碰发现开关: 测速只测主站首页(6s 超时),
+                            //而发现页是另一条 URL、另一套规则, 慢站/镜像站的发现页常常反而可用。
+                            //原逻辑"主站死→关发现"实测会把 467/648 个有发现页的源一次性关掉,
+                            //而且没有恢复路径(发现页从此消失)。发现可用性只由栏目体检结论决定
                             if (ms != null) {
-                                //主站通: 再测发现页, 可用点亮绿点, 不可用关掉
                                 checkExploreUrl(source.exploreUrl)?.let { source.enabledExplore = it }
-                            } else {
-                                //主站死: 发现页必死, 直接关掉绿点(否则站点失效绿点还亮, 自相矛盾)
-                                source.enabledExplore = false
                             }
                             results.add(source to ms)
                             onProgress(checkedCount.incrementAndGet(), total)
