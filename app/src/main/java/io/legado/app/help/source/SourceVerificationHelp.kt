@@ -91,6 +91,9 @@ object SourceVerificationHelp {
         saveResult: Boolean? = false,
         refetchAfterSuccess: Boolean? = true
     ) {
+        //体检期间不拉前台网页: 部分源在发现页/搜索里直接 startBrowser 打开登录/验证页,
+        //批量体检时会连续顶掉 app 界面(实测禁漫天堂等)
+        if (suspendForAudit) return
         source ?: throw NoStackTraceException("startBrowser parameter source cannot be null")
         require(url.length < 64 * 1024) { "startBrowser parameter url too long" }
         appCtx.startActivity<WebViewActivity> {
