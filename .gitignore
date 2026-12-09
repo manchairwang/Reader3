@@ -22,3 +22,4 @@ package-lock.json
 "HarmonyRelease/oh-package-lock.json5"  
 HarmonyRelease/  
 tmp_*
+*.png
