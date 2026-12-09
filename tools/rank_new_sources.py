@@ -19,7 +19,7 @@ BAD = ('没有找到', '未找到', '未收录', '抱歉', '搜索结果', '无�
 NOT_BOOK = ('词典', '图片', '短剧', '漫画', '听书', '音乐', '视频', '影视', '壁纸')
 TOP_TAG = '🏆热门榜Top'
 MIN_TESTED = 60          # 样本太小不算质量
-TOP_RATIO = 0.4          # 200 本书里搜到 80 本以上才挂 Top
+TOP_N = 20               # Top 标记只给命中率前 20 名, 老脚本同样是前 20 名的意思
 
 
 def strict_ok(title, name):
@@ -76,8 +76,8 @@ def main():
     solid = [r for r in rows if r['tested'] >= MIN_TESTED]
     news = [r for r in solid if r['url'] in share and '旧版补入' in (share[r['url']].get('bookSourceGroup') or '')]
     print(f'实测源 {len(rows)}, 样本足够(≥{MIN_TESTED}本) {len(solid)}, 其中新源 {len(news)}')
-    print(f'新源里有命中 {sum(1 for r in news if r["hits"] > 0)} 个; 命中率≥{TOP_RATIO:.0%} '
-          f'{sum(1 for r in news if r["ratio"] >= TOP_RATIO)} 个')
+    print(f'新源里有命中 {sum(1 for r in news if r["hits"] > 0)} 个; 进前 {TOP_N} 名的 '
+          f'{sum(1 for r in solid[:TOP_N] if r["url"] in share and "旧版补入" in (share[r["url"]].get("bookSourceGroup") or ""))} 个')
     print(f'\n{"命中率":>6} {"命中/实测":>9} {"2026":>5} {"2025":>5}  {"源名":24} 样例')
     for r in news[:25]:
         print(f'{r["ratio"]:6.1%} {r["hits"]}/{r["tested"]:<8} {r["hit2026"]:>5} {r["hit2025"]:>5}  '
@@ -88,23 +88,22 @@ def main():
         return
 
     # 只改分组标记: customOrder 由合并脚本按追加顺序给, 重排会打乱老源的人工顺序
+    # Top 只给命中率前 TOP_N 名, 其余一律摘掉(包括老脚本按命中数挂的)
+    top = {r['url'] for r in solid[:TOP_N]}
     data = json.load(open(SHARE, encoding='utf-8'))
-    order = {r['url']: i for i, r in enumerate(news)}
-    tagged = 0
+    tagged = cleared = 0
     for s in data:
-        i = order.get(s['bookSourceUrl'])
-        if i is None:
-            continue
         g = [x for x in (s.get('bookSourceGroup') or '').split(',') if x.strip()]
-        if news[i]['ratio'] >= TOP_RATIO and news[i]['tested'] >= MIN_TESTED:
+        if s['bookSourceUrl'] in top:
             if TOP_TAG not in g:
                 g.insert(0, TOP_TAG)
                 tagged += 1
-        else:
+        elif TOP_TAG in g:
             g = [x for x in g if x != TOP_TAG]
+            cleared += 1
         s['bookSourceGroup'] = ','.join(dict.fromkeys(g))
     json.dump(data, open(SHARE, 'w', encoding='utf-8', newline='\n'), ensure_ascii=False, indent=1)
-    print(f'新挂 {TOP_TAG} 标记 {tagged} 个; 已回写', SHARE, round(os.path.getsize(SHARE) / 1e6, 1), 'MB')
+    print(f'{TOP_TAG} 新挂 {tagged} 个, 摘掉 {cleared} 个; 已回写', SHARE, round(os.path.getsize(SHARE) / 1e6, 1), 'MB')
 
 
 if __name__ == '__main__':
