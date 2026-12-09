@@ -57,8 +57,8 @@ def main():
         for b in ('enabled', 'enabledExplore', 'enabledCookieJar'):
             f[b] = bool(f.get(b))  # DB 里是 0/1, share 用 true/false, 导入端统一
         alive = has_alive(f.get('exploreKindChars'))
-        if not alive and not (f.get('exploreUrl') or '').strip():
-            continue  # 没栏目也没体检结论的跳过(发现页无处可进)
+        if not alive and not (f.get('exploreUrl') or '').strip() and not (f.get('searchUrl') or '').strip():
+            continue  # 既没栏目也没搜索的站, 收进来是纯噪音
         if len(json.dumps(f, ensure_ascii=False)) > MAX_BYTES:
             big.append(f.get('bookSourceName') or url)  # 单条几 MB 的巨型 jsLib, 拖慢导入, share 一向不收
             continue

@@ -52,8 +52,9 @@ def main():
         nm = v.get('name') or ''
         if any(w in nm for w in NOT_BOOK) or '特殊' in (v.get('group') or ''):
             continue
-        titles = y2026 | y2025
-        ok = [b for b in (v.get('books') or []) if any(strict_ok(t, b) for t in titles)]
+        ok26 = [b for b in (v.get('books') or []) if any(strict_ok(t, b) for t in y2026)]
+        ok25 = [b for b in (v.get('books') or []) if any(strict_ok(t, b) for t in y2025)]
+        ok = list(dict.fromkeys(ok26 + ok25))
         tested = v.get('tested') or 0
         if tested <= 0:
             continue
@@ -61,8 +62,8 @@ def main():
             'url': url, 'name': nm, 'group': v.get('group') or '',
             'hits': len(ok), 'tested': tested, 'ms': v.get('ms', 0),
             'ratio': round(len(ok) / tested, 3),
-            'hit2026': sum(1 for b in ok if b in y2026),
-            'hit2025': sum(1 for b in ok if b in y2025),
+            'hit2026': len(ok26),
+            'hit2025': len(ok25),
             'books': ok[:20],
         })
     rows.sort(key=lambda r: (-r['ratio'], -r['hits'], r['ms']))
@@ -77,9 +78,9 @@ def main():
     print(f'实测源 {len(rows)}, 样本足够(≥{MIN_TESTED}本) {len(solid)}, 其中新源 {len(news)}')
     print(f'新源里有命中 {sum(1 for r in news if r["hits"] > 0)} 个; 命中率≥{TOP_RATIO:.0%} '
           f'{sum(1 for r in news if r["ratio"] >= TOP_RATIO)} 个')
-    print(f'\n{"命中率":>6} {"200本中":>7} {"2026":>5} {"2025":>5}  {"源名":24} 样例')
+    print(f'\n{"命中率":>6} {"命中/实测":>9} {"2026":>5} {"2025":>5}  {"源名":24} 样例')
     for r in news[:25]:
-        print(f'{r["ratio"]:6.1%} {r["hits"]:>7} {r["hit2026"]:>5} {r["hit2025"]:>5}  '
+        print(f'{r["ratio"]:6.1%} {r["hits"]}/{r["tested"]:<8} {r["hit2026"]:>5} {r["hit2025"]:>5}  '
               f'{r["name"][:24]:24} {",".join(r["books"][:3])}')
 
     if not apply:
