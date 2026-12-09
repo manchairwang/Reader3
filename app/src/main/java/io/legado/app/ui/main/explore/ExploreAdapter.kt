@@ -163,6 +163,11 @@ class ExploreAdapter(context: Context, val callBack: CallBack) :
                 )
                 tv.text = decorateKindTitle(kind.title, kindBadge.chars)
                 kind.style().apply(tv)
+                //栏目名要能看全: 书源自带的 flexBasisPercent(常见 0.2/0.25) 把 chip 压到 1/5 屏宽,
+                //1080x2340 手机上可用宽度≈44dp, 4 字名变"武侠小…", 2 字名加上排序圈后直接空白。
+                //丢掉宽度约束让 chip 按文字自适应, 塞不下由 flexWrap 换行
+                (tv.layoutParams as com.google.android.flexbox.FlexboxLayout.LayoutParams)
+                    .flexBasisPercent = -1f
                 if (kind.url.isNullOrBlank()) {
                     tv.setOnClickListener(null)
                 } else {
