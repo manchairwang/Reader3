@@ -6,7 +6,7 @@
 
 用法: py -3 rank_new_sources.py <hothit.json> <hotlists.json> [--apply]
 
---apply 时才回写 shareBookSource.json 的 customOrder(新站按命中率插到已测站之后)
+--apply 时才把 Top 标记写回 shareBookSource.json(不动 customOrder, 避免打乱老源人工顺序)
 """
 import json, os, sys
 
@@ -87,24 +87,24 @@ def main():
         print('\n未加 --apply, share 未改')
         return
 
-    # 新站按命中率重排 customOrder: 排在现有已测站之后、未测站之前
+    # 只改分组标记: customOrder 由合并脚本按追加顺序给, 重排会打乱老源的人工顺序
     data = json.load(open(SHARE, encoding='utf-8'))
     order = {r['url']: i for i, r in enumerate(news)}
-    base = 1000
+    tagged = 0
     for s in data:
         i = order.get(s['bookSourceUrl'])
         if i is None:
             continue
-        s['customOrder'] = base + i
         g = [x for x in (s.get('bookSourceGroup') or '').split(',') if x.strip()]
         if news[i]['ratio'] >= TOP_RATIO and news[i]['tested'] >= MIN_TESTED:
             if TOP_TAG not in g:
                 g.insert(0, TOP_TAG)
+                tagged += 1
         else:
             g = [x for x in g if x != TOP_TAG]
         s['bookSourceGroup'] = ','.join(dict.fromkeys(g))
     json.dump(data, open(SHARE, 'w', encoding='utf-8', newline='\n'), ensure_ascii=False, indent=1)
-    print('已回写', SHARE, round(os.path.getsize(SHARE) / 1e6, 1), 'MB')
+    print(f'新挂 {TOP_TAG} 标记 {tagged} 个; 已回写', SHARE, round(os.path.getsize(SHARE) / 1e6, 1), 'MB')
 
 
 if __name__ == '__main__':
