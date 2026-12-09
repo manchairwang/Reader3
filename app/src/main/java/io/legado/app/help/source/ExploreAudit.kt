@@ -76,6 +76,9 @@ object ExploreAudit {
     }
 
     private suspend fun runInner(onlySourceUrl: String?) {
+        //体检期间禁用源验证弹窗: 禁漫天堂等源的 JS 会 startBrowserAwait 拉起验证页,
+        //体检批量跑时前台全被验证页占满(实测)。体检结果不需要验证, 跳过即可
+        SourceVerificationHelp.suspendForAudit = true
         val done = AtomicInteger()
         val dead = AtomicInteger()
         val failed = AtomicInteger()
@@ -218,6 +221,7 @@ object ExploreAudit {
             finish.value = p
         } finally {
             running = false
+            SourceVerificationHelp.suspendForAudit = false
         }
     }
 

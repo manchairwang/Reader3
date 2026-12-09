@@ -1340,6 +1340,10 @@ object PicGenManager {
      * 失败退避(60s)期内的页跳过, 退避满自动重排(即失败页自动补图)
      */
     private suspend fun prefetchPass() {
+        //唯一的调度闸: 图片窗关了就不再排任何生图任务。
+        //原来只有 10s 周期循环查了 windowShow, 但翻页自修复(starveBoost)和
+        //onNetworkChanged 也直接调这里 → 关掉图片窗后翻几页仍会打大模型(用户实测)
+        if (!PicGenConfig.windowShow) return
         val pages = lastPages
         if (pages.isEmpty()) return
         val R = avgReadMs().takeIf { it > 0 } ?: DEFAULT_READ_MS

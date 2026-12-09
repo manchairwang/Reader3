@@ -17,6 +17,11 @@ import kotlin.time.Duration.Companion.minutes
  * 源验证
  */
 object SourceVerificationHelp {
+    /** 栏目体检期间置 true: startBrowserAwait 直接返回失败而不是拉起验证页,
+     *  否则体检批量跑会打开几十个 WebView 验证页占满前台 */
+    @Volatile
+    var suspendForAudit = false
+
 
     private val waitTime = 1.minutes.inWholeNanoseconds
 
@@ -37,6 +42,9 @@ object SourceVerificationHelp {
         useBrowser: Boolean,
         refetchAfterSuccess: Boolean = true
     ): String {
+        if (suspendForAudit) {
+            throw NoStackTraceException("体检期间跳过源验证")
+        }
         source
             ?: throw NoStackTraceException("getVerificationResult parameter source cannot be null")
         require(url.length < 64 * 1024) { "getVerificationResult parameter url too long" }
