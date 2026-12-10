@@ -122,8 +122,10 @@ class AnalyzeByJSonPath(json: Any) {
         }
     }
 
-    internal fun getObject(rule: String): Any {
-        return ctx.read(rule)
+    internal fun getObject(rule: String): Any? {
+        //规则与内容不匹配时(JSONPath 打在 HTML 上, 如发现栏目回退到搜索规则)ctx.read 会抛
+        //PathNotFoundException 一路冒到界面弹"加载失败"。这里当解析不出处理, 交给调用方当空结果
+        return runCatching { ctx.read<Any>(rule) }.onFailure { it.printOnDebug() }.getOrNull()
     }
 
     internal fun getList(rule: String): ArrayList<Any>? {

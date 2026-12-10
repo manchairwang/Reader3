@@ -860,7 +860,7 @@ object PicGenManager {
             val host = PicGenChannels.OMNI_HOSTS.firstOrNull { it.name == name && it.base.contains("100.") }
                 ?: PicGenChannels.OMNI_HOSTS.firstOrNull { it.name == name }
             val mbv = mbvAvailableHosts[name] != false
-            val schnell = host?.let { probeModelsContains("${it.base}/v1/models", it.token, "flux.1-schnell") } == true
+            val schnell = host?.let { probeModelsContains("${it.base}/v1/models", it.token, "flux.2-klein-4b") } == true
             sb.append("✓ mybestvision=${if (mbv) "✓" else "✗"} schnell=${if (schnell) "✓" else "✗"}\n")
         }
         sb.append("本地生图 pony: ")

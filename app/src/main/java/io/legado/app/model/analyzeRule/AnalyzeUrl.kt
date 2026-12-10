@@ -406,26 +406,17 @@ class AnalyzeUrl(
             val strResponse: StrResponse
             if (this.useWebView && useWebView) {
                 strResponse = when (method) {
-                    RequestMethod.POST -> {
-                        val res = getClient().newCallStrResponse(retry) {
-                            addHeaders(headerMap)
-                            url(urlNoQuery)
-                            if (!encodedForm.isNullOrEmpty() || body.isNullOrBlank()) {
-                                postForm(encodedForm ?: "")
-                            } else {
-                                postJson(body)
-                            }
-                        }
-                        BackstageWebView(
-                            url = res.url,
-                            html = res.body,
-                            tag = source?.getKey(),
-                            javaScript = webJs ?: jsStr,
-                            sourceRegex = sourceRegex,
-                            headerMap = headerMap,
-                            delayTime = webViewDelayTime
-                        ).getStrResponse()
-                    }
+                    //POST 表单交给 webView 提交: CF 类站点(trxs.cc 等)按 TLS 指纹拦 okhttp(拿到空响应),
+                    //webView 是完整浏览器栈能过; 原实现先 okhttp 再把结果喂 webView, 等于没走浏览器
+                    RequestMethod.POST -> BackstageWebView(
+                        url = urlNoQuery,
+                        postForm = encodedForm ?: body ?: "",
+                        tag = source?.getKey(),
+                        javaScript = webJs ?: jsStr,
+                        sourceRegex = sourceRegex,
+                        headerMap = headerMap,
+                        delayTime = webViewDelayTime
+                    ).getStrResponse()
 
                     else -> BackstageWebView(
                         url = url,

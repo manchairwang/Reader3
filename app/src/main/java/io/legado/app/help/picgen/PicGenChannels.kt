@@ -70,9 +70,7 @@ object PicGenChannels {
     //官方免费文生图：flux_1-dev / flux_1-schnell / flux_1-kontext-dev / flux.2-klein-4b /
     //               flux-3-image-klein / stable-diffusion-3_5-large / qwen-image
     val NIM_IMAGE_MODELS = listOf(
-        "black-forest-labs/flux.1-schnell",
-        "black-forest-labs/flux_1-schnell",
-        "black-forest-labs/flux_1-dev",
+        "black-forest-labs/flux.2-klein-4b",
         "qwen/qwen-image",
         "stability-ai/stable-diffusion-3_5-large"
     )
@@ -96,7 +94,7 @@ object PicGenChannels {
     //cat mybestvision 22.8s / cat schnell 502(上游坏, 由连败禁用自动避开)
     //模型级 ETA 调度自动选实测最快者, 慢者仅作兜底
     val OMNI_IMAGE_MODELS = listOf(
-        "nvidia/black-forest-labs/flux.1-schnell",
+        "nvidia/black-forest-labs/flux.2-klein-4b",
         "mybestvision"
     )
 

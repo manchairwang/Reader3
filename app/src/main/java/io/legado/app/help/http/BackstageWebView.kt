@@ -43,6 +43,9 @@ class BackstageWebView(
     private val overrideUrlRegex: String? = null,
     private val javaScript: String? = null,
     private val delayTime: Long = 0,
+    /** 非空时由 webView 提交这个表单(urlencoded 键值对)到 [url], 跳过 okhttp(CF 按 TLS 指纹拦截 okhttp,
+     *  trxs.cc 等站 okhttp 拿到空响应, 但 webView 是完整浏览器栈能过) */
+    private val postForm: String? = null,
 ) {
 
     private val mHandler = Handler(Looper.getMainLooper())
@@ -88,6 +91,31 @@ class BackstageWebView(
         mWebView = webView
         try {
             when {
+                //POST 表单交给 webView: 渲染一个自动提交的 form 页, 提交结果就是正常页面流,
+                //onPageFinished 后走原有取 html 的 JS 流程
+                !postForm.isNullOrEmpty() && !url.isNullOrEmpty() -> {
+                    val sb = StringBuilder("<form id='f' method='post' action='")
+                        .append(StringEscapeUtils.escapeHtml4(url)).append("'>")
+                    postForm.split('&').forEach { pair ->
+                        val idx = pair.indexOf('=')
+                        if (idx >= 0) {
+                            sb.append("<input type='hidden' name='")
+                                .append(StringEscapeUtils.escapeHtml4(pair.substring(0, idx)))
+                                .append("' value='")
+                                .append(StringEscapeUtils.escapeHtml4(pair.substring(idx + 1)))
+                                .append("'>")
+                        }
+                    }
+                    sb.append("</form><script>document.getElementById('f').submit()</script>")
+                    //先访问一次站根目录: CF 类站点对"上来就 POST"的无 cookie 会话直接回空白,
+                    //先 GET 首页让 webview 拿到 CF cookie, 完成后再提交表单
+                    val origin = runCatching {
+                        android.net.Uri.parse(url)!!.buildUpon().path("/").clearQuery().build().toString()
+                    }.getOrDefault(url)
+                    pendingFormHtml = sb.toString()
+                    webView.loadUrl(origin)
+                }
+
                 !html.isNullOrEmpty() -> if (url.isNullOrEmpty()) {
                     webView.loadData(html, "text/html", getEncoding())
                 } else {
@@ -145,10 +173,15 @@ class BackstageWebView(
         }
     }
 
+    /** 非空时: 首页预热完成后待提交的表单页 html */
+    private var pendingFormHtml: String? = null
+
     private inner class HtmlWebViewClient : WebViewClient() {
 
         private var runnable: EvalJsRunnable? = null
         private var isRedirect = false
+        //POST 表单模式: 先跳过首页预热的 onPageFinished, 再提交表单
+        private var skipFirstFinish = !postForm.isNullOrEmpty()
 
         override fun shouldOverrideUrlLoading(
             view: WebView,
@@ -163,6 +196,19 @@ class BackstageWebView(
         }
 
         override fun onPageFinished(view: WebView, url: String) {
+            if (skipFirstFinish) {
+                //首页预热完成, 现在加载表单壳页提交
+                skipFirstFinish = false
+                pendingFormHtml?.let { html ->
+                    pendingFormHtml = null
+                    mHandler.postDelayed({
+                        view.loadDataWithBaseURL(
+                            url, html, "text/html", getEncoding(), url
+                        )
+                    }, 500)
+                }
+                return
+            }
             setCookie(url)
             if (runnable == null) {
                 runnable = EvalJsRunnable(view, url, getJs())
@@ -197,6 +243,15 @@ class BackstageWebView(
                 if (result.isNotEmpty() && result != "null") {
                     val content = StringEscapeUtils.unescapeJson(result)
                         .replace(quoteRegex, "")
+                    //POST 表单模式: 提交跳转中 DOM 可能还是空壳(<html><body></body>), 不算结果,
+                    //等下一轮再取; 真正的结果页 body 里会有内容
+                    if (!postForm.isNullOrEmpty() && content.length < 100) {
+                        retry++
+                        if (retry <= 15) {
+                            mHandler.postDelayed(this@EvalJsRunnable, 1000)
+                            return@async
+                        }
+                    }
                     try {
                         val response = buildStrResponse(content)
                         callback?.onResult(response)
