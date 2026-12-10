@@ -308,6 +308,7 @@ class ReadBookActivity : BaseReadBookActivity(),
 
     override fun onPostCreate(savedInstanceState: Bundle?) {
         super.onPostCreate(savedInstanceState)
+        cachedBookKeyPrefix = null
         viewModel.initReadBookConfig(intent)
         Looper.myQueue().addIdleHandler {
             viewModel.initData(intent)
@@ -318,6 +319,7 @@ class ReadBookActivity : BaseReadBookActivity(),
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        cachedBookKeyPrefix = null
         viewModel.initData(intent)
     }
 
@@ -354,6 +356,7 @@ class ReadBookActivity : BaseReadBookActivity(),
         if (bookChanged) {
             bookChanged = false
             ReadBook.callBack = this
+            cachedBookKeyPrefix = null
             viewModel.initData(intent)
             justInitData = true
         } else {
@@ -1348,8 +1351,11 @@ class ReadBookActivity : BaseReadBookActivity(),
             //否则竖版排出的整章图在横版全部判 MISS 重新生成(反之亦然)
             rotationFallbackKey?.let { fb ->
                 rotationFallbackKey = null
-                val ok = fb.startsWith("c$chapterIndex@") && keyPositionNear(fb, key)
-                val fallback = if (ok) PicGenManager.cachedBitmap(fb) else null
+                //同书判断: 新 key 形如 "b{hash}-c{ch}@p{pos}", 章段是 "-c{ch}@p";
+                //老 key(升级前) "c{ch}@p{pos}" 无书前缀, 续显仅限同章
+                val sameChapter = fb.contains("-c$chapterIndex@p") || fb.startsWith("c$chapterIndex@p")
+                val fallback = if (sameChapter && keyPositionNear(fb, key))
+                    PicGenManager.cachedBitmap(fb) else null
                 if (fallback != null) {
                     PicGenManager.adoptCache(key, fb)
                     PicGenManager.onImageShown(key)
@@ -1410,12 +1416,26 @@ class ReadBookActivity : BaseReadBookActivity(),
     }
 
     /**
-     * 稳定图片 key：章节号 + 章内字符偏移（阅读位置），横竖屏分页变化不影响
+     * 稳定图片 key：书身份 + 章节号 + 章内字符偏移（阅读位置），横竖屏分页变化不影响。
+     * 书身份(书名+作者的散列短前缀)必须有: 没有它时换一本新书, 第一页 key 与旧书某页
+     * 撞上(c0@p123), 会直接命中旧书的图当本页显示且不再生图, 拼图背景也全是别书的图
      */
     private fun stableKey(page: TextPage): String {
         val chIdx = page.chapterIndex
         val pos = if (page.lineSize > 0) page.chapterPosition else ReadBook.durChapterPos
-        return "c$chIdx@p$pos"
+        return "${bookKeyPrefix()}c$chIdx@p$pos"
+    }
+
+    /** 每本书一个短散列前缀, 只在首次用到时算一次 */
+    private var cachedBookKeyPrefix: String? = null
+    private fun bookKeyPrefix(): String {
+        cachedBookKeyPrefix?.let { return it }
+        val book = ReadBook.book
+        val h = "${book?.name}:${book?.author}".hashCode()
+        val v = if (h < 0) h + Int.MAX_VALUE else h
+        val p = "b${v.toString(36)}-"
+        cachedBookKeyPrefix = p
+        return p
     }
 
     /**

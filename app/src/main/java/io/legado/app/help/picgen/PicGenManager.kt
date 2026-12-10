@@ -2636,12 +2636,19 @@ object PicGenManager {
      */
     fun buildMosaic(currentKey: String, offset: Int): Bitmap? {
         val cur = parseKeyPos(currentKey) ?: return null
-        val files = cacheDir.listFiles { f -> f.extension == "png" } ?: return null
-        val scored = files.mapNotNull { f ->
-            parseKeyPos(f.nameWithoutExtension)?.let { (ch, pos) ->
-                val d = kotlin.math.abs(ch - cur.first) * 1_000_000L + kotlin.math.abs(pos - cur.second)
-                Triple(d, f, ch)
-            }
+        //只拼本书的图: key 带书前缀后, 其他书的图拼进来对"相关度排序"毫无意义,
+        //用户看到的是一堆不相干画面的马赛克。老 key(无前缀)退化为全库——新书第一张图
+        //生成完才有带前缀的缓存, 首屏拼图允许用老缓存顶一下
+        val bookPrefix = Regex("""^b[\w]+-""").find(currentKey)?.value
+        val files: List<File> = cacheDir.listFiles { f -> f.extension == "png" }?.toList() ?: return null
+        var own = files.filter { f ->
+            bookPrefix != null && f.nameWithoutExtension.startsWith(bookPrefix)
+        }
+        if (own.isEmpty()) own = files
+        val scored = own.mapNotNull { f ->
+            val (ch, pos) = parseKeyPos(f.nameWithoutExtension) ?: return@mapNotNull null
+            val d = kotlin.math.abs(ch - cur.first) * 1_000_000L + kotlin.math.abs(pos - cur.second)
+            Triple(d, f, ch)
         }.sortedBy { it.first }
         if (scored.isEmpty()) return null
         val cell = 256
@@ -2669,7 +2676,8 @@ object PicGenManager {
 
     /** 解析 "c{ch}@p{pos}" → (ch, pos) */
     private fun parseKeyPos(key: String): Pair<Int, Int>? {
-        val m = Regex("""^c(\d+)@p(\d+)$""").find(key) ?: return null
+        //新 key "b{hash}-c{ch}@p{pos}"(书前缀防跨书撞 key), 老 key "c{ch}@p{pos}" 也认
+        val m = Regex("""^(?:b[\w]+-)?c(\d+)@p(\d+)$""").find(key) ?: return null
         return m.groupValues[1].toInt() to m.groupValues[2].toInt()
     }
 
@@ -2783,9 +2791,12 @@ object PicGenManager {
      */
     suspend fun findSimilarCachedKey(chapterIndex: Int, pageText: String): String? =
         withContext(Dispatchers.IO) {
+            //key 带 "b{hash}-" 书前缀: 同章候选必须限本书, 否则位移容错会把别书同章号的图顶上来。
+            //老 key(无前缀)不再参与容错——分不清属于哪本书, 宁可这一遍重新生成
             val prefix = "c$chapterIndex@p"
-            val cands = cacheDir.list()?.filter { it.startsWith(prefix) && it.endsWith(".png") }
-                ?: return@withContext null
+            val cands = cacheDir.list()?.filter { f ->
+                f.endsWith(".png") && f.contains("-$prefix")
+            } ?: return@withContext null
             if (cands.isEmpty() || pageText.isBlank()) return@withContext null
             val book = ReadBook.book ?: return@withContext null
             val chapter = appDb.bookChapterDao.getChapter(book.bookUrl, chapterIndex)
@@ -2797,7 +2808,7 @@ object PicGenManager {
             var bestScore = 0.90
             val window = pageText.length + 80
             for (f in cands) {
-                val pos = f.removePrefix(prefix).removeSuffix(".png").toIntOrNull() ?: continue
+                val pos = f.removeSuffix(".png").substringAfterLast("@p").toIntOrNull() ?: continue
                 if (pos >= content.length) continue
                 val seg = content.substring(pos, minOf(content.length, pos + window))
                 val score = jaccard(target, triGrams(seg))
