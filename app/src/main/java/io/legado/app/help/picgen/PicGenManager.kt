@@ -981,8 +981,8 @@ object PicGenManager {
                 knobBackoffSec = (knobBackoffSec - arg).coerceIn(20, 120)
                 "退避→${knobBackoffSec}s"
             }
-            "fillMore" -> {                  //开容量填充
-                knobFill = 1; "容量填充开启"
+            "fillMore" -> {                  //已废弃: 容量填充会为迟到页烧模型调用, 现由通用图接管
+                "容量填充已由通用图接管"
             }
             "raiseConcurrent" -> {           //提并发
                 knobMaxConcurrent = (knobMaxConcurrent + arg).coerceIn(1, MAX_CONCURRENT)
@@ -1266,7 +1266,7 @@ object PicGenManager {
     fun avgReadyRate(): Int = synchronized(readyScores) {
         if (readyScores.isEmpty()) -1 else (readyScores.sum() / readyScores.size).toInt()
     }
-    //R = 最近10次翻页间隔均值(阅读速度); G = 最近6次生图耗时均值(生图速度)
+    //R = 最近10次翻页间隔中位数(阅读速度); G = 最近6次生图耗时中位数(生图速度)
     //页在距离 d 处, 读者预计 d×R 后到达; 截止判据: 预计就绪时间(G×排队系数) ≤ d×R
     //无数据时 R/G 用保守默认值, 随记录积累自动收敛到真实节奏
     private var lastPages: List<Pair<String, String>> = emptyList()
@@ -1275,6 +1275,36 @@ object PicGenManager {
     private const val RETRY_BACKOFF_MS = 60_000L
     private const val DEFAULT_READ_MS = 8_000L
     private const val DEFAULT_GEN_MS = 30_000L
+
+    // ---- 预测性跳过 + 通用图 ----
+    //视界内判定"来不及就绪"的页: 不再打模型(省调用), 显示层改上通用图。
+    //例: R=6s/页, G=20s/张 → 一分钟读10页只来得及生成3张, 其余7张原来照样排队
+    //生成(读者早翻过去了, 白烧调用)——现在直接标 miss, 共用一张通用图
+    private val predictedMiss = ConcurrentHashMap<String, Boolean>()
+    @Volatile private var curPageSince = 0L    //当前页开始展示时刻(驻留升级判据)
+    @Volatile private var prevPages: List<Pair<String, String>> = emptyList()  //上一轮可见页(通用图取"前文")
+    private val genericJobMutex = Mutex()     //通用图单飞: 同刻最多一张在生成
+
+    /** UI: 取某页的通用图(未预测 miss 或未就绪返回 null) */
+    fun genericBitmapFor(cacheKey: String): Bitmap? {
+        if (!isPredictedMiss(cacheKey)) return null
+        val gkey = genericKeyFor(cacheKey) ?: return null
+        return cachedBitmap(gkey)
+    }
+
+    /** UI: 通用图诊断信息 */
+    fun genericInfoFor(cacheKey: String): String? {
+        val gkey = genericKeyFor(cacheKey) ?: return null
+        return genInfoCache[gkey] ?: "通用图(本段共用, 预测来不及单独生成)"
+    }
+    private const val GENERIC_SPAN_CHARS = 18_000  //≈30页换一段通用图
+
+    /** 滑动窗口中位数(比均值抗离群: 停留一页10分钟/渠道超时不会把节奏估计拖飞) */
+    private fun medianOf(q: ArrayDeque<Long>): Long {
+        if (q.isEmpty()) return 0L
+        val s = q.sorted()
+        return if (s.size % 2 == 1) s[s.size / 2] else (s[s.size / 2 - 1] + s[s.size / 2]) / 2
+    }
 
     /** 预取视界(页数): 步长+pad(旋钮)+自修复加成, 随 R/G 实时变化, 封顶 24 */
     fun prefetchHorizon(): Int {
@@ -1309,6 +1339,9 @@ object PicGenManager {
 
     fun onVisiblePagesChanged(pages: List<Pair<String, String>>) {
         if (!PicGenConfig.windowShow) return
+        //换页: 新一页开始展示(驻留计时起点), 上一轮页文本转存(通用图取"前文")
+        curPageSince = System.currentTimeMillis()
+        prevPages = lastPages
         //所有可见页 key(含短文本页): 用于任务取消判断, 避免误取消当前页的生成任务
         val allKeys = pages.filter { it.second.isNotBlank() }.map { it.first }.toSet()
         val cleaned = pages.filter { it.second.isNotBlank() }
@@ -1316,6 +1349,11 @@ object PicGenManager {
             .filter { it.second.length >= 20 }
         if (cleaned.isEmpty() && allKeys.isEmpty()) return
         lastPages = if (cleaned.isNotEmpty()) cleaned else pages.filter { it.second.isNotBlank() }.map { it.first to it.second }
+        //predictedMiss 只对可见页有意义, 翻走的页清掉(防集合无限膨胀)
+        if (predictedMiss.isNotEmpty()) {
+            val visible = lastPages.map { it.first }.toHashSet()
+            predictedMiss.keys.retainAll { it in visible }
+        }
         scope.launch {
             //diff：停掉不再需要的任务。上一轮可见页的在途任务保留至完成——
             //翻页后上一页的图可能马上被翻回看, 取消等于浪费已投入的生图算力(翻回时转圈重生成)
@@ -1335,8 +1373,7 @@ object PicGenManager {
     /**
      * 一轮预取调度（翻页时 + 每 10s 周期各跑一轮）:
      * 第一优先: 当前页/下一页必生成(读者正在看/马上看)
-     * 第二优先: 截止时间内能就绪的页, 按距离升序排队
-     * 容量填充: 剩余槽位继续调度更远页——图会迟到但进缓存, 不浪费空闲资源
+     * 第二优先: 截止时间内能就绪的页, 按距离升序排队; 来不及的标 predictedMiss 走通用图
      * 失败退避(60s)期内的页跳过, 退避满自动重排(即失败页自动补图)
      */
     private suspend fun prefetchPass() {
@@ -1353,6 +1390,7 @@ object PicGenManager {
         var skipped = 0
         var ready = 0
         var active = jobs.size
+        curPageSince = if (curPageSince <= 0L) now else curPageSince
 
         //排序辅助: 页距离 i(0=当前页), 截止判据
         //排队等待按在途任务数估(原 active>=上限才算排队——5槽跑1个也按无排队, ETA严重低估);
@@ -1375,37 +1413,41 @@ object PicGenManager {
             if (i > 0 && active >= knobMaxConcurrent) break  //下一页及以后受并发限制; 当前页(i=0)强制排
             genFor(key, text); active++; scheduled++
         }
-        //第二优先: 截止时间内能就绪的页(距离升序)
+        //第二优先: 截止时间内能就绪的页(距离升序)。
+        //来不及就绪的页: 不排生图(省模型调用), 标记 predictedMiss → 显示层上通用图。
+        //原来这些页照样进队列"迟到也生成", 读者早翻过去了, 纯烧调用次数。
+        //驻留升级(自适应): 读者停在本页超过 2×R(在慢慢看/停读)时, 取消 miss 标记
+        //并补排本页——停留时间越长, "来得及"的判断越宽, 图最终必出
+        val dwellMs = now - curPageSince
+        val dwellBoost = dwellMs >= 2 * R
         for ((i, page) in pages.withIndex()) {
             if (i <= 1) continue
             val key = page.first
             val text = page.second
-            if (isReady(key)) continue
+            if (isReady(key)) { predictedMiss.remove(key); continue }
             if (jobs.containsKey(key)) continue
             if (now - (lastFailAt[key] ?: 0L) < (lastFailBackoff[key] ?: knobBackoffSec * 1000L)) continue
             if (active >= knobMaxConcurrent) break
             if (deadlineOk(i, active)) {
+                predictedMiss.remove(key)
                 genFor(key, text); active++; scheduled++
+            } else if (dwellBoost && i <= 3) {
+                //近处页 + 读者驻留: 距离判断可能过时, 升级为真图
+                predictedMiss.remove(key)
+                genFor(key, text); active++; scheduled++
+            } else {
+                predictedMiss[key] = true
+                skipped++
             }
         }
-        //容量填充: 剩余槽位调度更远页(即使会迟到, 也进缓存供回看/停留);
-        //留 1 个空槽给后续截止页, 防止晚到图占满饿死准时图; 旋钮可关
-        if (knobFill > 0) {
-            for ((i, page) in pages.withIndex()) {
-                val key = page.first
-                val text = page.second
-                if (isReady(key)) continue
-                if (jobs.containsKey(key)) continue
-                if (now - (lastFailAt[key] ?: 0L) < (lastFailBackoff[key] ?: knobBackoffSec * 1000L)) continue
-                if (active >= knobMaxConcurrent - 1) break
-                //第二优先级排过的(截止内)跳过; 近页(i<=3)无条件填充——读者马上要看,
-                //迟到也比不排强(原写法把近页也 continue 掉, 第 2/3 页永远不生成 → 就绪必 0)
-                if (i > 3 && deadlineOk(i, active)) continue
-                genFor(key, text); active++; scheduled++; skipped++
-            }
+        //容量填充已删: "剩余槽位排更远页"生成的图读者到页时大概率用不上(迟到),
+        //每次都是一次真实模型调用; 这些页现在由 predictedMiss → 通用图覆盖。
+        //只在预测到有 miss 页且通用图缺失时, 补一张通用图
+        if (predictedMiss.isNotEmpty() && pages.any { predictedMiss[it.first] == true }) {
+            scheduleGenericIfMissing(pages)
         }
-        if (scheduled > 0 || ready > 0) {
-            LogUtils.d(TAG, "预取调度: 新排$scheduled 已就绪$ready 满载跳过$skipped " +
+        if (scheduled > 0 || ready > 0 || skipped > 0) {
+            LogUtils.d(TAG, "预取调度: 新排$scheduled 已就绪$ready 预测miss走通用图$skipped " +
                 "(R=${R / 1000}s/页 G=${G / 1000}s/张 视界=${prefetchHorizon()}页 并发$active/${knobMaxConcurrent} size=$dynamicSizePx)")
         }
     }
@@ -1414,6 +1456,60 @@ object PicGenManager {
     private fun isReady(cacheKey: String): Boolean {
         if (memCache.get(cacheKey) != null) return true
         return File(cacheDir, "$cacheKey.png").exists()
+    }
+
+    // ---- 通用图: 一段(~30页)共用一张, 前后页文本汇聚成提示词, 每几十页自动换新 ----
+
+    /** 某页 key 是否被预测为"来不及生成"→ 显示层应改上通用图 */
+    fun isPredictedMiss(cacheKey: String): Boolean = predictedMiss[cacheKey] == true
+
+    /** 当前段通用图 key: 页 key 形如 "b{hash}-c{ch}@p{pos}", 段号=pos/GENERIC_SPAN_CHARS */
+    fun genericKeyFor(cacheKey: String): String? {
+        //页 key 必须带书前缀(老 key 无前缀跳过, 通用图只在本书内复用)
+        val m = Regex("^b[0-9a-z]+-c(\\d+)@p(\\d+)$").find(cacheKey) ?: return null
+        val ch = m.groupValues[1]
+        val pos = m.groupValues[2].toLongOrNull() ?: return null
+        return "generic${cacheKey.substringBefore("-c")}-c${ch}@g${pos / GENERIC_SPAN_CHARS}"
+    }
+
+    /** 预测 miss 页存在且通用图缺失 → 单飞补一张(不占预取并发, 失败静默下轮再试) */
+    private fun scheduleGenericIfMissing(pages: List<Pair<String, String>>) {
+        val pageKeys = pages.map { it.first }
+        //只对被标 miss 的页取段 key(它就是读者要到达却来不及生成的页)
+        val gkey = pageKeys.firstOrNull { predictedMiss[it] == true }?.let { genericKeyFor(it) } ?: return
+        if (isReady(gkey)) return
+        scope.launch {
+            if (!genericJobMutex.tryLock()) return@launch  //同刻只允许一张在生成
+            try {
+                if (isReady(gkey)) return@launch            //锁间隙内别的协程可能已补上
+                //段文本: 前一轮可见页 + 本轮, 前后覆盖≈20页
+                val texts = (prevPages + pages).map { it.second }.filter { it.isNotBlank() }
+                val merged = texts.joinToString("\n").take(6_000)
+                if (merged.length < 200) return@launch
+                val gPrompt = PromptBuilder.buildFallbackPrompt(merged) +
+                    ", wide establishing shot, general atmosphere of the scene, single image only, no text"
+                status(pageKeys.first(), "通用图生成中…")
+                val t0 = System.currentTimeMillis()
+                val (bytes, source) = generateImage(gPrompt)
+                if (isBlackImage(bytes)) throw IllegalStateException("通用图全黑")
+                recordSuccess(System.currentTimeMillis() - t0, "generic")
+                val bmp = decodeBytes(bytes) ?: throw IllegalStateException("图片解码失败")
+                File(cacheDir, "$gkey.png").writeBytes(bytes)
+                memCache.put(gkey, bmp)
+                genInfoCache[gkey] = "$source(generic)\n${gPrompt.take(400)}"
+                LogUtils.d(TAG, "通用图就绪: $gkey (${texts.size}页文本汇聚)")
+                //通用图就绪: 告诉显示层当前 miss 页可刷新
+                withContext(Dispatchers.Main + NonCancellable) {
+                    onStatus?.invoke(pageKeys.first(), "通用图已更新")
+                }
+            } catch (e: Exception) {
+                if (e !is kotlinx.coroutines.CancellationException) {
+                    LogUtils.d(TAG, "通用图失败: ${e.message}")
+                }
+            } finally {
+                genericJobMutex.unlock()
+            }
+        }
     }
 
     // ---- 生图耗时统计（全局滑动窗口，最近 6 次）----
@@ -1471,10 +1567,8 @@ object PicGenManager {
         saveStats()
     }
 
-    /** 用户最近 10 次平均单页阅读耗时，无样本返回 0 */
-    fun avgReadMs(): Long = synchronized(readTimesMutex) {
-        if (readTimes.isEmpty()) 0L else readTimes.sum() / readTimes.size
-    }
+    /** 用户最近 10 次单页阅读耗时中位数，无样本返回 0(自适应: 驻留/走神样本不拖飞节奏) */
+    fun avgReadMs(): Long = synchronized(readTimesMutex) { medianOf(readTimes) }
 
     // ---- 模型级调度：每(base, model) 最近 5 次生图耗时 → ETA 排序, 最快模型优先占用并发闸 ----
     private val modelTimes = ConcurrentHashMap<String, ArrayDeque<Long>>() //key "base|model"
@@ -1635,10 +1729,7 @@ object PicGenManager {
 
     /** 近期平均生图耗时（毫秒），无样本返回 0 */
     private fun avgGenTimeMs(): Long {
-        synchronized(genTimesMutex) {
-            if (genTimes.isEmpty()) return 0L
-            return genTimes.sum() / genTimes.size
-        }
+        synchronized(genTimesMutex) { return medianOf(genTimes) }
     }
 
     //成功样本单独窗口: 截止判据用成功均值(慢失败样本会把 avgGenTimeMs 抬到 45s+,
@@ -1651,10 +1742,8 @@ object PicGenManager {
         }
     }
 
-    /** 近期成功生图均值, 无样本返回 0 */
-    private fun successGenTimeMs(): Long = synchronized(genTimesMutex) {
-        if (successGenTimes.isEmpty()) 0L else successGenTimes.sum() / successGenTimes.size
-    }
+    /** 近期成功生图中位数, 无样本返回 0 */
+    private fun successGenTimeMs(): Long = synchronized(genTimesMutex) { medianOf(successGenTimes) }
 
     /**
      * 动态分辨率决策：综合 就绪度 + 近期耗时

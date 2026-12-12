@@ -1367,19 +1367,35 @@ class ReadBookActivity : BaseReadBookActivity(),
                 }
             }
             LogUtils.d("PicGen", "showPicForKey MISS key=$key")
-            showLoading(key)
+            //预测性 miss 页优先上通用图(该页判定来不及生成, 不再打模型):
+            //有图先展示, 真图永远不会来(该页没排任务), 通用图在就绪时由复查取到
+            val generic = PicGenManager.genericBitmapFor(key)
+            if (generic != null) {
+                LogUtils.d("PicGen", "通用图顶上 $key")
+                setBitmap(generic)
+                showInfo(PicGenManager.genericInfoFor(key))
+            } else {
+                showLoading(key)
+            }
             removeCallbacks(picRecheckRunnable)
             picRecheckRunnable = Runnable {
                 //守卫: 翻页后此闭包捕获的 key 已过期, 不能把旧页图设到新页上
                 if (key != currentPicKey) return@Runnable
                 if (hasImage()) return@Runnable
                 val bmp = runCatching { PicGenManager.cachedBitmap(key) }.getOrNull()
+                    //本页没排任务时, 通用图就绪也走这里(不写本页缓存, 保持 miss 语义)
+                    ?: PicGenManager.genericBitmapFor(key)
                 if (bmp != null) {
                     runCatching {
-                        PicGenManager.onImageShown(key)
-                        lastShownPicKey = key
-                        setBitmap(bmp)
-                        showInfo(PicGenManager.infoFor(key))
+                        if (PicGenManager.isPredictedMiss(key)) {
+                            setBitmap(bmp)
+                            showInfo(PicGenManager.genericInfoFor(key))
+                        } else {
+                            PicGenManager.onImageShown(key)
+                            lastShownPicKey = key
+                            setBitmap(bmp)
+                            showInfo(PicGenManager.infoFor(key))
+                        }
                     }
                 } else {
                     //未就绪继续等: 复查不再设次数上限(原 45×2s=90s 停, 但生图竞速超时
