@@ -1427,7 +1427,10 @@ object PicGenManager {
             if (isReady(key)) { predictedMiss.remove(key); continue }
             if (jobs.containsKey(key)) continue
             if (now - (lastFailAt[key] ?: 0L) < (lastFailBackoff[key] ?: knobBackoffSec * 1000L)) continue
-            if (active >= knobMaxConcurrent) break
+            //满载不打断标记: 当前页强制调度常把并发顶满, break 会让 miss 标记永远打不上,
+            //通用图路径随之失效(实测日志: 快速翻页10轮 预测miss一直为0)。满载的页直接标 miss,
+            //下轮 10s 调度槽位空出时 deadlineOk 的会重排并摘掉标记
+            if (active >= knobMaxConcurrent) { predictedMiss[key] = true; skipped++; continue }
             if (deadlineOk(i, active)) {
                 predictedMiss.remove(key)
                 genFor(key, text); active++; scheduled++
