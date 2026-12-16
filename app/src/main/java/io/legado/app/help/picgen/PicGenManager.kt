@@ -1789,17 +1789,22 @@ object PicGenManager {
     /** 单页生图：缓存命中直接回调，否则起任务 */
     private suspend fun genFor(cacheKey: String, pageText: String) {
         if (jobs.size >= knobMaxConcurrent) return  //与 prefetchPass 同一旋钮, evolver 降并发时这里同步收紧
+        //图片窗已关: 不再弹 key 窗。等待期协程不在 jobs 表里(占位注册在其后),
+        //shutdownAll 取消不到——关窗后卡在等待循环/逐页排队的调度仍会反复弹 AgnesKeysDialog(用户实测)
+        if (!PicGenConfig.windowShow) return
         //首次生图前的 key 拦截：tailscale 不可达且无用户 key 时，弹出配置窗口直到填好
         if (userKeyRequired()) {
-            withContext(Dispatchers.Main) { onRequestUserKey?.invoke() }
-            //等待用户完成配置（最多 3 分钟，期间每 2s 复查是否已配好）
+            withContext(Dispatchers.Main) { if (PicGenConfig.windowShow) onRequestUserKey?.invoke() }
+            //等待用户完成配置（最多 3 分钟，期间每 2s 复查是否已配好; 关窗即放弃等待）
             var waited = 0
-            while (userKeyRequired() && waited < 180) {
+            while (userKeyRequired() && waited < 180 && PicGenConfig.windowShow) {
                 kotlinx.coroutines.delay(2_000L)
                 waited += 2
             }
             if (userKeyRequired()) {
-                withContext(Dispatchers.Main + NonCancellable) { onStatus?.invoke(cacheKey, "需先配置生图 key（设置→图片生成→key 管理）") }
+                if (PicGenConfig.windowShow) {
+                    withContext(Dispatchers.Main + NonCancellable) { onStatus?.invoke(cacheKey, "需先配置生图 key（设置→图片生成→key 管理）") }
+                }
                 return
             }
         }
