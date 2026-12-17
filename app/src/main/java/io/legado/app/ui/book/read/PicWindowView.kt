@@ -4,6 +4,7 @@ import android.content.Context
 import android.animation.ObjectAnimator
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
+import android.graphics.Matrix
 import android.util.AttributeSet
 import android.view.GestureDetector
 import android.view.LayoutInflater
@@ -158,10 +159,30 @@ class PicWindowView @JvmOverloads constructor(
 
     fun setBitmap(bitmap: Bitmap) {
         stopMosaic()
+        ivPic.scaleType = ImageView.ScaleType.MATRIX
         ivPic.setImageBitmap(bitmap)
+        ivPic.post { applyTopCrop(bitmap, ivPic.width, ivPic.height) }
         ivPic.visibility = VISIBLE
         stopLoading()
         tvStatus.visibility = GONE
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        ivPic.drawable?.let { d ->
+            if (d is android.graphics.drawable.BitmapDrawable) applyTopCrop(d.bitmap, w, h)
+        }
+    }
+
+    /** 铺满窗口；宽度不够时两侧居中裁，高度不够时只从底部裁，保留图片顶部。 */
+    private fun applyTopCrop(bitmap: Bitmap, w: Int, h: Int) {
+        if (w <= 0 || h <= 0 || bitmap.width <= 0 || bitmap.height <= 0) return
+        val scale = maxOf(w.toFloat() / bitmap.width, h.toFloat() / bitmap.height)
+        val dx = (w - bitmap.width * scale) / 2f
+        ivPic.imageMatrix = Matrix().apply {
+            setScale(scale, scale)
+            postTranslate(dx, 0f)
+        }
     }
 
     /** 左下角诊断层：info 形如 "提示词\n来源"，null 或开关关闭则隐藏 */

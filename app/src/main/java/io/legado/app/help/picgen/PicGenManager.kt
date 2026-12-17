@@ -78,6 +78,48 @@ object PicGenManager {
     private const val SLOW_MS = 30_000L   //耗时>30s 视为偏慢
     @Volatile
     private var dynamicSizePx = BASE_SIZE
+    @Volatile
+    private var windowAspect = 1f
+    @Volatile
+    private var aspectCacheKey = "1x1"
+
+    /** 图片窗口当前宽高比标识；参与页面缓存 key，横竖屏或窗口尺寸变化后自然分批缓存。 */
+    fun windowAspectTag(): String = aspectCacheKey
+
+    /** 窗口尺寸改变时更新请求比例；返回比例是否变化。 */
+    @Synchronized
+    fun setWindowSize(width: Int, height: Int): Boolean {
+        if (width <= 0 || height <= 0) return false
+        windowAspect = width.toFloat() / height
+        var a = width
+        var b = height
+        while (b != 0) { val t = a % b; a = b; b = t }
+        val key = "${width / a}x${height / a}"
+        if (key == aspectCacheKey) return false
+        aspectCacheKey = key
+        dynamicSizePx = fitWindowSize(dynamicSizePx)
+        // 旧比例的在途任务不再有用；取消并清掉保留页，避免占着并发槽位
+        val stale = jobs.values.toList()
+        jobs.clear()
+        prevVisibleKeys = emptySet()
+        stale.forEach { it.cancel() }
+        return true
+    }
+
+    private fun fitWindowSize(levelSize: String): String {
+        val level = levelSize.substringBefore("x").toIntOrNull() ?: 768
+        val r = kotlin.math.sqrt(windowAspect.toDouble().coerceIn(0.25, 4.0))
+        var w = kotlin.math.round(level * r).toInt()
+        var h = kotlin.math.round(level / r).toInt()
+        val min = minOf(w, h)
+        if (min < 768) {
+            val k = 768f / min
+            w = kotlin.math.round(w * k).toInt()
+            h = kotlin.math.round(h * k).toInt()
+        }
+        fun snap(v: Int) = maxOf(768, ((v + 8) / 16) * 16)
+        return "${snap(w)}x${snap(h)}"
+    }
 
     //后台协程里任何漏网异常若没人接, 会走默认未捕获处理器直接崩进程。
     //生图是后台副业, 单次异常没有理由拖垮阅读: 兜住并记日志
@@ -1354,7 +1396,9 @@ object PicGenManager {
             val visible = lastPages.map { it.first }.toHashSet()
             predictedMiss.keys.retainAll { it in visible }
         }
+        val scheduleAspect = windowAspectTag()
         scope.launch {
+            if (windowAspectTag() != scheduleAspect) return@launch
             //diff：停掉不再需要的任务。上一轮可见页的在途任务保留至完成——
             //翻页后上一页的图可能马上被翻回看, 取消等于浪费已投入的生图算力(翻回时转圈重生成)
             val keep = allKeys + prevVisibleKeys
@@ -1363,9 +1407,10 @@ object PicGenManager {
                 toCancel.values.forEach { it.cancel() }
                 toCancel.keys.forEach { jobs.remove(it) }
             }
+            if (windowAspectTag() != scheduleAspect) return@launch
             prevVisibleKeys = allKeys
             //动态分辨率：综合 就绪度 + 近期生图耗时 决策
-            dynamicSizePx = decideSize(allKeys)
+            dynamicSizePx = fitWindowSize(decideSize(allKeys))
             prefetchPass()
         }
     }
@@ -1481,6 +1526,7 @@ object PicGenManager {
         //只对被标 miss 的页取段 key(它就是读者要到达却来不及生成的页)
         val gkey = pageKeys.firstOrNull { predictedMiss[it] == true }?.let { genericKeyFor(it) } ?: return
         if (isReady(gkey)) return
+        val genericAspect = windowAspectTag()
         scope.launch {
             if (!genericJobMutex.tryLock()) return@launch  //同刻只允许一张在生成
             try {
@@ -1494,6 +1540,7 @@ object PicGenManager {
                 status(pageKeys.first(), "通用图生成中…")
                 val t0 = System.currentTimeMillis()
                 val (bytes, source) = generateImage(gPrompt)
+                if (windowAspectTag() != genericAspect) return@launch
                 if (isBlackImage(bytes)) throw IllegalStateException("通用图全黑")
                 recordSuccess(System.currentTimeMillis() - t0, "generic")
                 val bmp = decodeBytes(bytes) ?: throw IllegalStateException("图片解码失败")
@@ -1824,6 +1871,7 @@ object PicGenManager {
         //若 launch 后才注册, 两个调度方都通过 containsKey 检查 → 同页生成两次/竞态写盘
         val placeholder = scope.launch { }
         jobs[cacheKey] = placeholder
+        val jobAspect = windowAspectTag()
         val job = scope.launch {
             var timing = false
             var t0 = 0L
@@ -1834,6 +1882,7 @@ object PicGenManager {
                 t0 = System.currentTimeMillis()
                 timing = true
                 val (bytes, source) = generateImage(prompt)
+                if (windowAspectTag() != jobAspect) return@launch
                 if (isBlackImage(bytes)) {
                     throw IllegalStateException("生图返回全黑图")
                 }
@@ -2465,13 +2514,15 @@ object PicGenManager {
         return try {
             //OpenAI 兼容格式优先: sdcpp 系服务不认 size/response_format 而用默认超大尺寸导致超时,
             //直接发 width/height(steps 省时间)——OpenAI 兼容层通常也容忍这些字段
-            val px = dynamicSizePx.split("x").let { if (it.size == 2) it[0].toInt() else 768 }
+            val dims = dynamicSizePx.split("x")
+            val width = dims.getOrNull(0)?.toIntOrNull() ?: 768
+            val height = dims.getOrNull(1)?.toIntOrNull() ?: 768
             val body = gson.toJson(
                 mapOf(
                     "prompt" to prompt,
                     "n" to 1,
-                    "width" to px,
-                    "height" to px,
+                    "width" to width,
+                    "height" to height,
                     "steps" to 20,
                     "response_format" to "b64_json"
                 )
@@ -2493,8 +2544,8 @@ object PicGenManager {
             val body2 = gson.toJson(
                 mapOf(
                     "prompt" to prompt,
-                    "width" to 512,
-                    "height" to 512,
+                    "width" to width,
+                    "height" to height,
                     "steps" to 25,
                     "cfg_scale" to 1,
                     "sampler_name" to "euler",

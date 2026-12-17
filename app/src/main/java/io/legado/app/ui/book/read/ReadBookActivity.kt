@@ -1147,6 +1147,16 @@ class ReadBookActivity : BaseReadBookActivity(),
         }
         //点右上角关闭按钮：切窗口后立即同步正文 margin，保证彻底收起
         picWindow.onClose = { upPicWindowLayout() }
+        //实际布局尺寸变化（旋转、分屏、窗口比例调整）后，同步请求比例并按新比例重排
+        picWindow.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or, ob ->
+            val w = r - l
+            val h = b - t
+            if (w > 0 && h > 0 && (w != or - ol || h != ob - ot) &&
+                PicGenManager.setWindowSize(w, h)
+            ) {
+                picWindow.post { triggerPicGen() }
+            }
+        }
         //窗口手势翻页：与正文翻页一致（左滑/快滑下一页，右滑上一页），菜单打开时不响应
         picWindow.onPageTurn = { next ->
             if (!menuLayoutIsVisible) {
@@ -1183,6 +1193,7 @@ class ReadBookActivity : BaseReadBookActivity(),
         val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         if (isLandscape) {
             val w = (resources.displayMetrics.widthPixels * PicGenConfig.widthRatio).toInt()
+            PicGenManager.setWindowSize(w, resources.displayMetrics.heightPixels)
             picWindow.visibility = View.VISIBLE
             (picWindow.layoutParams as? FrameLayout.LayoutParams)?.let {
                 it.width = w
@@ -1199,6 +1210,7 @@ class ReadBookActivity : BaseReadBookActivity(),
             picWindow.wholeLeftPx = resources.displayMetrics.widthPixels - w
         } else {
             val h = (resources.displayMetrics.heightPixels * PicGenConfig.heightRatio).toInt()
+            PicGenManager.setWindowSize(resources.displayMetrics.widthPixels, h)
             picWindow.visibility = View.VISIBLE
             (picWindow.layoutParams as? FrameLayout.LayoutParams)?.let {
                 it.width = FrameLayout.LayoutParams.MATCH_PARENT
@@ -1439,7 +1451,7 @@ class ReadBookActivity : BaseReadBookActivity(),
     private fun stableKey(page: TextPage): String {
         val chIdx = page.chapterIndex
         val pos = if (page.lineSize > 0) page.chapterPosition else ReadBook.durChapterPos
-        return "${bookKeyPrefix()}c$chIdx@p$pos"
+        return "${bookKeyPrefix()}a${PicGenManager.windowAspectTag()}-c$chIdx@p$pos"
     }
 
     /** 每本书一个短散列前缀, 只在首次用到时算一次 */
@@ -1449,7 +1461,7 @@ class ReadBookActivity : BaseReadBookActivity(),
         val book = ReadBook.book
         val h = "${book?.name}:${book?.author}".hashCode()
         val v = if (h < 0) h + Int.MAX_VALUE else h
-        val p = "b${v.toString(36)}-"
+        val p = "b${v.toString(36)}"
         cachedBookKeyPrefix = p
         return p
     }
@@ -1459,6 +1471,7 @@ class ReadBookActivity : BaseReadBookActivity(),
      * 超过一屏文字量就说明不是同一处, 不能续显)
      */
     private fun keyPositionNear(a: String, b: String, tolerance: Int = 1500): Boolean {
+        if (a.substringBefore("-c") != b.substringBefore("-c")) return false
         val pa = a.substringAfterLast("@p", "").toIntOrNull() ?: return false
         val pb = b.substringAfterLast("@p", "").toIntOrNull() ?: return false
         return kotlin.math.abs(pa - pb) <= tolerance
