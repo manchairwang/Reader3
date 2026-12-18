@@ -863,7 +863,12 @@ object PicGenManager {
             val t0 = System.currentTimeMillis()
             //发现失败不算服务不可用：很多站（如 agnes）不提供 /v1/models，直接用兜底模型实测
             val disc = discoverModels(base, token)
-            if (disc.ids != null) svcCache[siteKey] = classifyModels(disc.ids, disc.imageIds)
+            if (disc.ids != null) {
+                svcCache[siteKey] = classifyModels(disc.ids, disc.imageIds)
+            } else {
+                //发现失败清旧缓存: 否则文案出现"发现0个(图3/文6)"两处口径不一致
+                svcCache.remove(siteKey)
+            }
             val ms = System.currentTimeMillis() - t0
             val svc = svcCache[siteKey]
             val chatModels = svc?.chat?.takeIf { it.isNotEmpty() } ?: fallbackChat
@@ -922,8 +927,15 @@ object PicGenManager {
                         )
                     }
                 }
-                "$siteKey: ✓ ${ms}ms · 发现模型${disc.ids?.size ?: 0}个(图${svc?.image?.size ?: 0}/文${svc?.chat?.size ?: 0}) " +
-                    "摘要模型[$okModel] · 实测 $lastRes" +
+                //文案口径: 发现失败/实测用兜底模型时明确标注, 不再显示误导性的"发现模型0个"
+                val discPart = if (disc.ids != null) {
+                    "发现模型${disc.ids.size}个(图${svc?.image?.size ?: 0}/文${svc?.chat?.size ?: 0})"
+                } else {
+                    "发现失败(兜底实测)"
+                }
+                val srcTag = if (svc != null && okModel in svc.chat) "" else "(兜底)"
+                "$siteKey: ✓ ${ms}ms · $discPart " +
+                    "摘要模型[$okModel]$srcTag · 实测 $lastRes" +
                     if (imageResults.isEmpty()) "" else " · 图实测[${imageResults.joinToString(", ")}]"
             } else {
                 "$siteKey: ✗ 试了${attempts.size}个模型全失败(最后 $lastModel) ${lastRes ?: "无响应"} " +
