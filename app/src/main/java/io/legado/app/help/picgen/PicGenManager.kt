@@ -25,6 +25,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
@@ -131,10 +133,35 @@ object PicGenManager {
     /** 供 UI 层(PicWindowView)启动拼图生成协程 */
     fun mosaicScope(): CoroutineScope = scope
 
+    /**
+     * 自动生图工作标记: 带此标记的协程所发 HTTP 请求登记在 genCalls, 关窗时 shutdownAll 统一取消;
+     * 用户手动点「检测」的请求不带标记, 不受关窗影响。
+     */
+    private class GenWorkMarker : kotlin.coroutines.AbstractCoroutineContextElement(Key) {
+        companion object Key : kotlin.coroutines.CoroutineContext.Key<GenWorkMarker>
+    }
+
+    // 生图/摘要/预取等一次性工作作用域: 关窗 shutdownAll 取消 genWorkJob 并换新,
+    // 原来这些协程都直接 scope.async, 只 cancel jobs 表取消不到 → 关窗后仍持续打各模型(用户实测)
+    private val genWorkParent: Job? = scope.coroutineContext[Job]
+    @Volatile
+    private var genWorkJob = SupervisorJob(genWorkParent)
+    private val genScope: CoroutineScope
+        get() = CoroutineScope(scope.coroutineContext + genWorkJob + GenWorkMarker())
+
+    // 常驻循环(探活/恢复/基准/预取/进化)不挂 genWorkJob(关了还要能再开), 只带标记:
+    // 关窗后在途 Call 被 cancel, 新请求在 executeCall 入口按 windowShow 拦截
+    private val autoScope: CoroutineScope
+        get() = CoroutineScope(scope.coroutineContext + GenWorkMarker())
+
+    // 在途自动生图 HTTP Call: shutdownAll 里 call.cancel() 立即打断阻塞中的 execute()
+    private val genCalls: MutableSet<okhttp3.Call> =
+        java.util.Collections.newSetFromMap(ConcurrentHashMap<okhttp3.Call, Boolean>())
+
     init {
         //注意：Kotlin object 属性和 init 块按声明顺序执行，此处(文件头部)await 不到靠后的字段，
         //组合注册/恢复循环放到协程内执行——那时所有字段已初始化完成。
-        scope.launch {
+        autoScope.launch {
             registerAllCombos()
             loadStats()
             startComboRecoveryLoop()
@@ -173,7 +200,7 @@ object PicGenManager {
      * 覆盖失败页补图(退避期后自动重排)与空闲容量填充(更远页提前缓存)。
      */
     private fun startPrefetchLoop() {
-        scope.launch {
+        autoScope.launch {
             while (true) {
                 kotlinx.coroutines.delay(10_000L)
                 //兜住单轮异常: 调度循环静默死掉 = 之后不再预取, 就绪率永久 0 且无迹象
@@ -196,6 +223,13 @@ object PicGenManager {
      * （探活/模型发现循环按 windowShow 跳过；jobs 全部取消清空）
      */
     fun shutdownAll() {
+        // 1) 连根取消全部自动生图协程(竞速/摘要/通用图/章节摘要), 换新 Job 供下次开窗使用
+        genWorkJob.cancel()
+        genWorkJob = SupervisorJob(genWorkParent)
+        // 2) 中断在途 HTTP 请求: 阻塞中的 execute() 被 call.cancel() 立即打断
+        genCalls.forEach { runCatching { it.cancel() } }
+        genCalls.clear()
+        // 3) 取消单页任务表
         if (jobsMutex.tryLock()) {
             try {
                 jobs.values.forEach { it.cancel() }
@@ -204,6 +238,10 @@ object PicGenManager {
                 jobsMutex.unlock()
             }
         }
+        // 4) 章节摘要任务不在 jobs 表, 单独取消
+        chapterKwJob?.cancel()
+        chapterKwJob = null
+        chapterKwJobIdx = -1
     }
 
     // ---- DNS 回退: 已知污染域名内置真IP优先, 其余先用系统解析, 失败再补内置 IP ----
@@ -283,7 +321,7 @@ object PicGenManager {
         //探活结论作废: 下一轮探活循环立即跑(主循环 sleep 时长短窗内会自然触发,
         //这里直接把 omniReachable 置 false 会在网络恢复前错误解禁 agnes 内置 key——
         //更安全的做法是让"探活缓存新鲜度"过期, 阅读页回调后 scope 内补一轮探活
-        scope.launch {
+        autoScope.launch {
             kotlinx.coroutines.delay(2_000L)  //等网络栈稳定(tailscale 重连要几秒)
             if (PicGenConfig.windowShow) {
                 LogUtils.d(TAG, "网络切换: 立即补一轮全渠道探活+调度")
@@ -365,7 +403,7 @@ object PicGenManager {
             withTimeoutOrNull(8_000L) {
                 val builder = Request.Builder().url(url)
                 if (token != null) builder.header("Authorization", "Bearer $token")
-                clientFor(url).newCall(builder.build()).execute().use { it.code !in 401..403 }
+                executeCall(clientFor(url), builder.build()).use { it.code !in 401..403 }
             } ?: false
         } catch (e: Exception) {
             false
@@ -376,7 +414,7 @@ object PicGenManager {
     private suspend fun probeReachable(url: String): Boolean {
         return try {
             withTimeoutOrNull(8_000L) {
-                clientFor(url).newCall(Request.Builder().url(url).build()).execute().use { true }
+                executeCall(clientFor(url), Request.Builder().url(url).build()).use { true }
             } ?: false
         } catch (e: Exception) {
             false
@@ -398,7 +436,7 @@ object PicGenManager {
             withTimeoutOrNull(10_000L) {
                 val builder = Request.Builder().url(url)
                 builder.header("Authorization", "Bearer $token")
-                clientFor(url).newCall(builder.build()).execute().use { resp ->
+                executeCall(clientFor(url), builder.build()).use { resp ->
                     if (resp.code !in 200..299) return@use false
                     //只取前 512KB: models 列表异常大时 string() 会把整包读进内存, 实测 OOM 崩进程
                     val body = resp.peekBody(512L * 1024).string()
@@ -585,12 +623,13 @@ object PicGenManager {
 
     /** 后台恢复探测循环：扫描下线的组合，到点探测 /v1/models，恢复则回可用列表 */
     private fun startComboRecoveryLoop() {
-        scope.launch {
+        autoScope.launch {
             while (true) {
                 kotlinx.coroutines.delay(COMBO_PROBE_INTERVAL_MS)
                 if (!PicGenConfig.windowShow) continue
                 val now = System.currentTimeMillis()
                 for (c in combos.values) {
+                    if (!PicGenConfig.windowShow) break
                     if (c.ok || c.nextProbeAt > now) continue
                     try {
                         //探测也过 agnes 限流闸(恢复循环会对下线组合逐个探测, 不闸会突破 8/min)
@@ -599,9 +638,12 @@ object PicGenManager {
                             val req = Request.Builder().url("${c.base}/v1/models")
                                 .header("Authorization", "Bearer ${c.token}")
                                 .build()
-                            clientFor("${c.base}/v1/models").newCall(req).execute().use { it.isSuccessful }
+                            executeCall(clientFor("${c.base}/v1/models"), req).use { it.isSuccessful }
                         } == true
                         if (reachable) comboRecovered(c) else comboProbeFail(c)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        if (!PicGenConfig.windowShow) break
+                        throw e
                     } catch (e: Exception) {
                         comboProbeFail(c)
                     }
@@ -735,7 +777,7 @@ object PicGenManager {
                 val req = Request.Builder().url("$base/v1/models")
                     .header("Authorization", "Bearer $token")
                     .build()
-                clientFor("$base/v1/models").newCall(req).execute().use { resp ->
+                executeCall(clientFor("$base/v1/models"), req).use { resp ->
                     code = resp.code
                     //模型列表可能很大, 限读 512KB 防 OOM
                     if (resp.isSuccessful) resp.peekBody(512L * 1024).string() else null
@@ -808,7 +850,7 @@ object PicGenManager {
             targets.add(Triple(PicGenChannels.NIM_SITE.key, PicGenChannels.NIM_SITE.base, it))
         }
         targets.map { (k, b, t) ->
-            scope.async {
+            genScope.async {
             discoverModels(b, t).let { d ->
                 d.ids?.let { svcCache[k] = classifyModels(it, d.imageIds) }
             }
@@ -1236,7 +1278,7 @@ object PicGenManager {
 
     private fun startEvolutionLoop() {
         LogUtils.d(TAG, "进化循环: 已启动(每3分钟一轮)")
-        scope.launch {
+        autoScope.launch {
             //用 15s 小步累加代替一次 delay(180s): 实测在部分机型上单个长 delay 的续体
             //迟迟不恢复(20s 能准点跑, 180s 十分钟都不 tick), 累加式不受影响
             var waitedMs = 0L
@@ -1372,7 +1414,7 @@ object PicGenManager {
                 "自修复: 连续5页就绪0% → 视界+4页(${prefetchHorizon()}页)/并发$knobMaxConcurrent/填充开; " +
                     "队列[${queueStats()}] G=${avgGenTimeMs() / 1000}s R=${avgReadMs() / 1000}s"
             )
-            scope.launch { prefetchPass() }
+            genScope.launch { prefetchPass() }
         } else if (starveBoost > 0 && rates.takeLast(4).count { it >= 50f } >= 2) {
             starveBoost = 0
             evoLog("自修复恢复: 就绪率回升${avgReadyRate()}%, 视界回落${prefetchHorizon()}页")
@@ -1479,7 +1521,7 @@ object PicGenManager {
             predictedMiss.keys.retainAll { it in visible }
         }
         val scheduleAspect = windowAspectTag()
-        scope.launch {
+        genScope.launch {
             if (windowAspectTag() != scheduleAspect) return@launch
             //diff：停掉不再需要的任务。上一轮可见页的在途任务保留至完成——
             //翻页后上一页的图可能马上被翻回看, 取消等于浪费已投入的生图算力(翻回时转圈重生成)
@@ -1609,7 +1651,7 @@ object PicGenManager {
         val gkey = pageKeys.firstOrNull { predictedMiss[it] == true }?.let { genericKeyFor(it) } ?: return
         if (isReady(gkey)) return
         val genericAspect = windowAspectTag()
-        scope.launch {
+        genScope.launch {
             if (!genericJobMutex.tryLock()) return@launch  //同刻只允许一张在生成
             try {
                 if (isReady(gkey)) return@launch            //锁间隙内别的协程可能已补上
@@ -1805,7 +1847,7 @@ object PicGenManager {
     private var benchRR = 0
     private const val BENCH_PROMPT = "a simple red apple, minimalist illustration"
     private fun startBenchmarkLoop() {
-        scope.launch {
+        autoScope.launch {
             while (true) {
                 kotlinx.coroutines.delay(10 * 60_000L)
                 if (!PicGenConfig.windowShow) continue
@@ -1951,10 +1993,10 @@ object PicGenManager {
         }
         //预占槽位防重复生成: prefetchPass 可能并发跑(翻页触发+10s周期),
         //若 launch 后才注册, 两个调度方都通过 containsKey 检查 → 同页生成两次/竞态写盘
-        val placeholder = scope.launch { }
+        val placeholder = genScope.launch { }
         jobs[cacheKey] = placeholder
         val jobAspect = windowAspectTag()
-        val job = scope.launch {
+        val job = genScope.launch {
             var timing = false
             var t0 = 0L
             try {
@@ -2070,7 +2112,7 @@ object PicGenManager {
         val idx = ReadBook.durChapterIndex
         chapterKwCache?.takeIf { it.first == idx }?.let { return it.second.ifBlank { null } }
         val job = chapterKwJob?.takeIf { it.isActive && chapterKwJobIdx == idx }
-            ?: scope.async {
+            ?: genScope.async {
                 computeChapterKeywords(book, idx)
             }.also { chapterKwJob = it; chapterKwJobIdx = idx }
         return withTimeoutOrNull(CHAT_WAIT_MS + 2_000L) { job.await() }
@@ -2186,7 +2228,7 @@ object PicGenManager {
         }
         if (tasks.isEmpty()) return null
         @Suppress("UNCHECKED_CAST")
-        return raceFirst(tasks.map { scope.async { it() } }) { it != null } as? String
+        return raceFirst(tasks.map { genScope.async { it() } }) { it != null } as? String
     }
 
     private suspend fun chatOnce(base: String, token: String, model: String, prompt: String): String? {
@@ -2371,7 +2413,7 @@ object PicGenManager {
         //开场先探一轮：全部渠道都在冷却/下线时立即报真实原因，别伪装成超时
         val t0 = System.currentTimeMillis()
         val result = withTimeoutOrNull(RACE_TIMEOUT_MS) {
-            raceFirst(families.map { scope.async { it() } }) { it != null }
+            raceFirst(families.map { genScope.async { it() } }) { it != null }
         }
         @Suppress("UNCHECKED_CAST")
         return (result as? Pair<ByteArray, String>)
@@ -2469,7 +2511,7 @@ object PicGenManager {
         val tasks = wave.map { (base, tk, siteKey, _) ->
             val models = PicGenChannels.AGNES_IMAGE_MODELS[siteKey].orEmpty()
             val model = fastestModel(base, models, agnesRR)
-            scope.async {
+            genScope.async {
                 imageOpenai(base, tk, model, prompt)?.let { (bytes, m) -> bytes to "${m}@${siteKey}" }
             }
         }
@@ -2492,7 +2534,7 @@ object PicGenManager {
         nimRR++
         val tasks = (0 until minOf(6, combos.size)).map { i ->
             val (model, tk) = combos[(off + i) % combos.size]
-            scope.async {
+            genScope.async {
                 imageOpenai(base, tk, model, prompt)?.let { (bytes, m) -> bytes to "${m}@nim" }
             }
         }
@@ -2529,7 +2571,7 @@ object PicGenManager {
         }
         if (tasks.isEmpty()) return null
         @Suppress("UNCHECKED_CAST")
-        return raceFirst(tasks.map { scope.async { it() } }) { it != null } as? Pair<ByteArray, String>
+        return raceFirst(tasks.map { genScope.async { it() } }) { it != null } as? Pair<ByteArray, String>
     }
 
     private suspend fun imageOmniroute(prompt: String): Pair<ByteArray, String>? {
@@ -2555,12 +2597,12 @@ object PicGenManager {
         }
         if (mbvTasks.isEmpty() && schnellTasks.isEmpty()) return null
         val deferred = ArrayList<Deferred<Any?>>()
-        mbvTasks.forEach { deferred.add(scope.async { it() }) }
+        mbvTasks.forEach { deferred.add(genScope.async { it() }) }
         if (mbvTasks.isNotEmpty() && schnellTasks.isNotEmpty()) {
             //schnell 延迟加入竞速
-            deferred.add(scope.async { kotlinx.coroutines.delay(8_000L); schnellTasks.firstOrNull()?.invoke() })
+            deferred.add(genScope.async { kotlinx.coroutines.delay(8_000L); schnellTasks.firstOrNull()?.invoke() })
         } else {
-            schnellTasks.forEach { deferred.add(scope.async { it() }) }
+            schnellTasks.forEach { deferred.add(genScope.async { it() }) }
         }
         @Suppress("UNCHECKED_CAST")
         return raceFirst(deferred) { it != null } as? Pair<ByteArray, String>
@@ -2771,6 +2813,32 @@ object PicGenManager {
         }
     }
 
+    /**
+     * 自动生图协程(带 GenWorkMarker)的 HTTP 调用统一入口:
+     * - 登记到 genCalls, 关窗 shutdownAll() 时 call.cancel() 立即打断阻塞中的请求
+     * - 关窗后拒绝发起新请求(用户手动检测不带标记, 不受影响)
+     */
+    private suspend fun executeCall(client: okhttp3.OkHttpClient, request: Request): okhttp3.Response {
+        if (currentCoroutineContext()[GenWorkMarker] == null) {
+            return client.newCall(request).execute()
+        }
+        if (!PicGenConfig.windowShow || !currentCoroutineContext().isActive) {
+            throw kotlinx.coroutines.CancellationException("图片窗口已关闭")
+        }
+        val call = client.newCall(request)
+        genCalls.add(call)
+        try {
+            return call.execute()
+        } catch (e: java.io.IOException) {
+            if (!PicGenConfig.windowShow || !currentCoroutineContext().isActive) {
+                throw kotlinx.coroutines.CancellationException("图片窗口已关闭", e)
+            }
+            throw e
+        } finally {
+            genCalls.remove(call)
+        }
+    }
+
     private suspend fun postJsonRequest(url: String, json: String, token: String?): String {
         val builder = Request.Builder().url(url)
         builder.postJson(json)
@@ -2778,12 +2846,14 @@ object PicGenManager {
         val request = builder.build()
         rateGate(url)
         semaphoreFor(url).withPermit {
-            val doCall: (okhttp3.OkHttpClient) -> okhttp3.Response = { cl ->
-                cl.newBuilder()
-                    .callTimeout(IMG_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-                    .readTimeout(IMG_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-                    .build()
-                    .newCall(request).execute()
+            val doCall: suspend (okhttp3.OkHttpClient) -> okhttp3.Response = { cl ->
+                executeCall(
+                    cl.newBuilder()
+                        .callTimeout(IMG_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                        .readTimeout(IMG_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                        .build(),
+                    request
+                )
             }
             val client = clientFor(url)
             var response = doCall(client)
@@ -2822,7 +2892,7 @@ object PicGenManager {
 
     private suspend fun fetchBytes(url: String): ByteArray {
         val request = Request.Builder().url(url).build()
-        clientFor(url).newCall(request).execute().use { response ->
+        executeCall(clientFor(url), request).use { response ->
             if (!response.isSuccessful) throw IllegalStateException("HTTP ${response.code}")
             return response.body?.bytes() ?: throw IllegalStateException("空响应")
         }
@@ -2859,7 +2929,7 @@ object PicGenManager {
     ): Any? {
         if (deferred.isEmpty()) return null
         val winner = CompletableDeferred<Any?>()
-        val mainJob = scope.launch {
+        val mainJob = genScope.launch {
             try {
                 val done = ArrayList<Deferred<Any?>>()
                 while (done.size < deferred.size) {
@@ -2881,10 +2951,13 @@ object PicGenManager {
                 winner.completeExceptionally(e)
             }
         }
-        val result = winner.await()
-        mainJob.cancel()
-        deferred.filter { it.isActive }.forEach { it.cancel() }
-        return result
+        return try {
+            winner.await()
+        } finally {
+            //父协程被取消(翻页/关窗超时)也走这里: 收掉所有竞速子任务, 不留在后台继续烧请求
+            mainJob.cancel()
+            deferred.filter { it.isActive }.forEach { it.cancel() }
+        }
     }
 
     // ---- 冷却路由 ----
