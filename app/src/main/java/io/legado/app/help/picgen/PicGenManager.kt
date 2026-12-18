@@ -696,16 +696,35 @@ object PicGenManager {
     private val NON_CHAT_RE =
         Regex("(?i)embed|rerank|rank|whisper|clip|ocr|guard|moderation|retriev|speech|tts|asr|safety|yolo|detect")
 
-    private fun classifyModels(ids: List<String>): SvcModels {
-        val image = ids.filter { IMAGE_MODEL_RE.containsMatchIn(it) }
-        val chat = ids.filter { !IMAGE_MODEL_RE.containsMatchIn(it) && !NON_CHAT_RE.containsMatchIn(it) }
+    //模型名含数字版本号(如 sensenova-u1.6-lite、flux.2-klein)的 u 系列模型是生图模型
+    //(sensenova 实测: /v1/models 的 output_modalities=["image"], 名字不含 image)
+    private val U_SERIES_IMAGE_RE = Regex("(?i)u\\d+\\.\\d+")
+
+    private fun classifyModels(ids: List<String>, imageIds: List<String> = emptyList()): SvcModels {
+        //商汤类列表自带 input_modalities/output_modalities: output 含 image 的模型就是生图模型
+        //实测: sensenova_cn 列表里生图模型是 sensenova-u1.6-lite(output_modalities:["image"]),
+        //名字里根本没有 image/flux 字样——只靠名字正则会把真正的生图模型漏成图0
+        val image = ids.filter {
+            IMAGE_MODEL_RE.containsMatchIn(it) || U_SERIES_IMAGE_RE.containsMatchIn(it) ||
+                imageIds.any { s -> s.equals(it, true) }
+        }
+        val imageSet = image.toSet()
+        val chat = ids.filter {
+            it !in imageSet && !IMAGE_MODEL_RE.containsMatchIn(it) && !NON_CHAT_RE.containsMatchIn(it) &&
+                !U_SERIES_IMAGE_RE.containsMatchIn(it)
+        }
         //偏好常见摘要模型排前
         val prefer = Regex("(?i)instruct|nemotron|llama|qwen|deepseek|sensenova|sensechat|agnes|step|gpt|flash")
         return SvcModels(image.take(6), chat.sortedByDescending { prefer.containsMatchIn(it) }.take(6))
     }
 
     /** GET /v1/models 结果：ids 为 null 表示发现失败（httpCode/err 供诊断） */
-    data class ModelsDiscovery(val ids: List<String>?, val httpCode: Int?, val err: String?)
+    data class ModelsDiscovery(
+        val ids: List<String>?,
+        val httpCode: Int?,
+        val err: String?,
+        val imageIds: List<String> = emptyList()
+    )
 
     private suspend fun discoverModels(base: String, token: String): ModelsDiscovery {
         return try {
@@ -725,9 +744,26 @@ object PicGenManager {
             if (data == null) return ModelsDiscovery(null, code, if (code == null) "超时" else null)
             val obj = parseJson(data) ?: return ModelsDiscovery(null, code, "解析失败")
             val arr = obj.getAsJsonArray("data") ?: return ModelsDiscovery(null, code, "无data")
-            val ids = arr.mapNotNull { it.asJsonObject?.get("id")?.takeIf { id -> !id.isJsonNull }?.asString }
-            LogUtils.d(TAG, "discoverModels $base → ${ids.size}个: ${ids.take(20)}")
-            return ModelsDiscovery(ids, code, null)
+            val ids = ArrayList<String>()
+            val imageIds = ArrayList<String>()
+            arr.forEach { it ->
+                val o = it.asJsonObject ?: return@forEach
+                val id = o.get("id")?.takeIf { s -> !s.isJsonNull }?.asString ?: return@forEach
+                //列表自带 output_modalities 含 image → 该模型是生图模型(商汤 u 系列名字里没
+                //image 字样, 只靠名字正则会漏); 名字含 image 等关键字的也照记
+                val mods = o.getAsJsonArray("output_modalities")
+                    ?.mapNotNull { m -> m.takeIf { !it.isJsonNull }?.asString }
+                    ?: emptyList()
+                val caps = o.get("capabilities")?.asJsonArray
+                    ?.mapNotNull { c -> c.takeIf { !it.isJsonNull }?.asString }
+                    ?: emptyList()
+                if (mods.any { it.equals("image", true) } || caps.any { it.equals("image", true) }) {
+                    imageIds.add(id)
+                }
+                ids.add(id)
+            }
+            LogUtils.d(TAG, "discoverModels $base → ${ids.size}个: ${ids.take(20)} 生图${imageIds.size}个: $imageIds")
+            return ModelsDiscovery(ids, code, null, imageIds)
         } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException) throw e
             ModelsDiscovery(null, null, e.message ?: e.javaClass.simpleName)
@@ -737,7 +773,9 @@ object PicGenManager {
     /** 某站可用模型组（缓存优先，缓存为空则现场发现一次） */
     private suspend fun svcModels(siteKey: String, base: String, token: String): SvcModels? {
         svcCache[siteKey]?.let { return it }
-        val models = discoverModels(base, token).ids?.let { classifyModels(it) }
+        val models = discoverModels(base, token).let { d ->
+            d.ids?.let { classifyModels(it, d.imageIds) }
+        }
         if (models != null) svcCache[siteKey] = models
         return models
     }
@@ -771,7 +809,9 @@ object PicGenManager {
         }
         targets.map { (k, b, t) ->
             scope.async {
-                discoverModels(b, t).ids?.let { svcCache[k] = classifyModels(it) }
+            discoverModels(b, t).let { d ->
+                d.ids?.let { svcCache[k] = classifyModels(it, d.imageIds) }
+            }
             }
         }.forEach { it.join() }
     }
@@ -823,7 +863,7 @@ object PicGenManager {
             val t0 = System.currentTimeMillis()
             //发现失败不算服务不可用：很多站（如 agnes）不提供 /v1/models，直接用兜底模型实测
             val disc = discoverModels(base, token)
-            if (disc.ids != null) svcCache[siteKey] = classifyModels(disc.ids)
+            if (disc.ids != null) svcCache[siteKey] = classifyModels(disc.ids, disc.imageIds)
             val ms = System.currentTimeMillis() - t0
             val svc = svcCache[siteKey]
             val chatModels = svc?.chat?.takeIf { it.isNotEmpty() } ?: fallbackChat
@@ -854,7 +894,10 @@ object PicGenManager {
             if (okModel != null) {
                 //文生图模型实测: 发现的 image 候选逐个真实出图验证(自行检测模型能力, 不靠名字猜)
                 val imageResults = ArrayList<String>()
-                svc?.image?.take(3)?.forEach { im ->
+                //u 系列等名字没关键字的模型: 先用 OpenAI 格式真出一次图; 失败再用 message 端点探测
+                //(商汤实测 /v1/images/generations 不支持 u 系列, 但 u1.6 的出图在别的端点/能力里)
+                val imCandidates = (svc?.image ?: disc.imageIds ?: emptyList()).take(3)
+                imCandidates.forEach { im ->
                     val t1 = System.currentTimeMillis()
                     val r = try {
                         imageOpenai(base, token, im, "a simple red apple")
@@ -862,9 +905,21 @@ object PicGenManager {
                         if (e is kotlinx.coroutines.CancellationException) throw e
                         null
                     }
-                    imageResults.add(
-                        if (r != null) "$im=${(System.currentTimeMillis() - t1) / 1000}s✓" else "$im✗"
-                    )
+                    val sec = (System.currentTimeMillis() - t1) / 1000
+                    if (r != null) {
+                        imageResults.add("$im=${sec}s✓")
+                    } else {
+                        //OpenAI 格式失败 → 再按 message 端点试一次(返回含图/URL 即算可用)
+                        val msgRes = try {
+                            probeImageChat(base, token, im)
+                        } catch (e: Exception) {
+                            if (e is kotlinx.coroutines.CancellationException) throw e
+                            null
+                        }
+                        imageResults.add(
+                            if (msgRes != null) "$im=${sec}s✓(${msgRes})" else "$im✗"
+                        )
+                    }
                 }
                 "$siteKey: ✓ ${ms}ms · 发现模型${disc.ids?.size ?: 0}个(图${svc?.image?.size ?: 0}/文${svc?.chat?.size ?: 0}) " +
                     "摘要模型[$okModel] · 实测 $lastRes" +
@@ -2199,6 +2254,59 @@ object PicGenManager {
         }
     }
 
+    /** 用 message 端点探测一个模型是否能产出图像: 请求里带 image 输出偏好,
+     *  响应里出现图片 URL / b64 即返回"可用"标注; 失败返回 null。
+     *  用于 /v1/images/generations 不支持的 u 系列等模型(商汤实测不支持) */
+    private suspend fun probeImageChat(base: String, token: String, model: String): String? {
+        val body = gson.toJson(
+            mapOf(
+                "model" to model,
+                "messages" to listOf(mapOf("role" to "user", "content" to "a simple red apple")),
+                "max_tokens" to 256,
+                "modalities" to listOf("text", "image")
+            )
+        )
+        val data = withTimeoutOrNull(IMG_TIMEOUT_MS) {
+            postJsonRequest("$base/v1/chat/completions", body, token)
+        } ?: return null
+        val obj = parseJson(data) ?: return null
+        val s = data.lowercase()
+        if (s.contains("b64_json") || s.contains("image_url") || s.contains("/images/") ||
+            s.contains("data:image") || s.contains("\"url\"") && s.contains("image")
+        ) {
+            return "message端点出图"
+        }
+        return null
+    }
+
+    /** message 端点出图(与 probeImageChat 同请求): 成功返回解码字节与"模型@站点"标注 */
+    private suspend fun imageViaChat(base: String, token: String, model: String, prompt: String): Pair<ByteArray, String>? {
+        val body = gson.toJson(
+            mapOf(
+                "model" to model,
+                "messages" to listOf(mapOf("role" to "user", "content" to prompt.take(PROMPT_MAX))),
+                "max_tokens" to 256,
+                "modalities" to listOf("text", "image")
+            )
+        )
+        val data = withTimeoutOrNull(IMG_TIMEOUT_MS) {
+            postJsonRequest("$base/v1/chat/completions", body, token)
+        } ?: return null
+        //响应里找图片: b64 或 URL
+        val obj = parseJson(data) ?: return null
+        val s = data
+        val b64 = Regex("\"b64_json\"\\s*:\\s*\"([A-Za-z0-9+/=]{64,})\"").find(s)?.groupValues?.get(1)
+        if (b64 != null) return decodeB64(b64) to "$model(message)"
+        val url = Regex("https?://[^\"\\s]+\\.(?:png|jpg|jpeg|webp)[^\"\\s]*").find(s)?.value
+        if (url != null) {
+            val bytes = try { fetchBytes(url) } catch (e: Exception) { null }
+            if (bytes != null && bytes.isNotEmpty()) return bytes to "$model(message)"
+        }
+        val dataUrl = Regex("data:image/[^;]+;base64,([A-Za-z0-9+/=]{64,})").find(s)?.groupValues?.get(1)
+        if (dataUrl != null) return decodeB64(dataUrl) to "$model(message)"
+        return null
+    }
+
     // ---- 生图：agnes/sensenova/NIM/omni 多族并行竞速，最先成功赢；本地 pony/qwen 探活后用 ----
     private suspend fun generateImage(prompt: String): Pair<ByteArray, String> {
         val families = ArrayList<suspend () -> Pair<ByteArray, String>?>()
@@ -2398,7 +2506,10 @@ object PicGenManager {
                 }
                 listOf(first, second).distinct().forEach { model ->
                     tasks.add {
-                        imageOpenai(base, tk, model, prompt)?.let { (bytes, m) -> bytes to "${m}@${site.key}" }
+                        //u 系列等 /v1/images/generations 不支持的模型: OpenAI 格式失败后走 message 端点
+                        val r = imageOpenai(base, tk, model, prompt)
+                            ?: imageViaChat(base, tk, model, prompt)
+                        r?.let { (bytes, m) -> bytes to "${m}@${site.key}" }
                     }
                 }
             }
