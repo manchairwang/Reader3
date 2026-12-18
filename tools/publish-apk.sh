@@ -23,7 +23,17 @@ cp "$SRC" "$DEST"
 echo "发布: $DEST"
 
 # 安装到模拟器(失败不阻塞, 可能没开机)
-adb connect 192.168.1.17:5555 >/dev/null 2>&1
-adb -s 192.168.1.17:5555 install -r "$(cygpath -w "$SRC" 2>/dev/null || echo "$SRC")" 2>&1 | tail -1 && \
-  adb -s 192.168.1.17:5555 shell am start -n io.legado.app.debug/io.legado.app.ui.welcome.WelcomeActivity >/dev/null 2>&1 && \
-  echo "已安装并启动(模拟器)" || echo "模拟器未装(可能离线)"
+# 自动取 VM IP(DHCP 会变): 优先 MuMuManager 查 VM 内 wlan0, 取不到则用已连接的 *:5555 设备
+MUMU="${MUMU_MANAGER:-/d/Software/MuMu/nx_main/MuMuManager.exe}"
+EMU_IP=$([ -x "$MUMU" ] && "$MUMU" sh -v 0 -c "ip -4 addr show wlan0" 2>/dev/null | grep -oP 'inet \K[0-9.]+' | head -1)
+EMU_IP=${EMU_IP:-${EMU:-}}
+[ -n "$EMU_IP" ] || EMU_IP=$(adb devices 2>/dev/null | awk '/:5555[[:space:]]+device/{sub(":5555","",$1); print $1; exit}')
+DEV="${EMU_IP:+$EMU_IP:5555}"
+if [ -n "$DEV" ]; then
+  adb connect "$DEV" >/dev/null 2>&1
+  adb -s "$DEV" install -r "$(cygpath -w "$SRC" 2>/dev/null || echo "$SRC")" 2>&1 | tail -1 && \
+    adb -s "$DEV" shell am start -n io.legado.app.debug/io.legado.app.ui.welcome.WelcomeActivity >/dev/null 2>&1 && \
+    echo "已安装并启动(模拟器 $DEV)" || echo "模拟器未装(可能离线)"
+else
+  echo "模拟器未装(未找到 VM IP)"
+fi
