@@ -892,11 +892,12 @@ object PicGenManager {
                 }
             }
             if (okModel != null) {
-                //文生图模型实测: 发现的 image 候选逐个真实出图验证(自行检测模型能力, 不靠名字猜)
+                //文生图模型实测: 硬编码的站点可用模型 + 发现的 image 候选, 去重后逐个真实出图验证
                 val imageResults = ArrayList<String>()
                 //u 系列等名字没关键字的模型: 先用 OpenAI 格式真出一次图; 失败再用 message 端点探测
                 //(商汤实测 /v1/images/generations 不支持 u 系列, 但 u1.6 的出图在别的端点/能力里)
-                val imCandidates = (svc?.image ?: disc.imageIds ?: emptyList()).take(3)
+                val hardcodedImage = PicGenChannels.AGNES_IMAGE_MODELS[siteKey].orEmpty()
+                val imCandidates = (hardcodedImage + (svc?.image ?: disc.imageIds ?: emptyList()).take(3)).distinct()
                 imCandidates.forEach { im ->
                     val t1 = System.currentTimeMillis()
                     val r = try {
@@ -1809,7 +1810,7 @@ object PicGenManager {
             for (site in PicGenChannels.AGNES_SITES) {
                 val custom = if (site.key == "agnes_cn") PicGenConfig.agnesKeysCn else PicGenConfig.agnesKeysCom
                 for (tk in userKeys(custom)) {
-                    for (m in PicGenChannels.AGNES_IMAGE_MODELS) {
+                    for (m in PicGenChannels.AGNES_IMAGE_MODELS[site.key].orEmpty()) {
                         candidates.add { imageOpenai(site.base, tk, m, BENCH_PROMPT) }
                     }
                 }
@@ -2445,16 +2446,16 @@ object PicGenManager {
         for (site in PicGenChannels.AGNES_SITES) {
             val custom = if (site.key == "agnes_cn") PicGenConfig.agnesKeysCn else PicGenConfig.agnesKeysCom
             for (tk in userKeys(custom)) {
-                val models = PicGenChannels.AGNES_IMAGE_MODELS
+                val models = PicGenChannels.AGNES_IMAGE_MODELS[site.key].orEmpty()
                 val model = fastestModel(site.base, models, agnesRR + candidates.size)
                 val eta = avgModelTimeMs(site.base, model).let { if (it > 0) it else ETA_UNKNOWN_MS }
-                candidates.add(Quadruple(site.base, tk, "agnes_user", eta))
+                candidates.add(Quadruple(site.base, tk, site.key, eta))
             }
         }
         if (candidates.isEmpty()) return null
         val wave = candidates.sortedBy { it.fourth }.take(minOf(AGNES_WAVE, candidates.size))
         val tasks = wave.map { (base, tk, siteKey, _) ->
-            val models = PicGenChannels.AGNES_IMAGE_MODELS
+            val models = PicGenChannels.AGNES_IMAGE_MODELS[siteKey].orEmpty()
             val model = fastestModel(base, models, agnesRR)
             scope.async {
                 imageOpenai(base, tk, model, prompt)?.let { (bytes, m) -> bytes to "${m}@${siteKey}" }

@@ -31,11 +31,17 @@ object PicGenChannels {
         )
     )
 
-    //agnes 文生图模型：三模型轮换
-    val AGNES_IMAGE_MODELS = listOf(
-        "agnes-image-2.5-flash",
-        "agnes-image-2.1-flash",
-        "agnes-image-2.0-flash"
+    //agnes 文生图模型：按站点硬编码实测可用清单（2026-12-18）。检测时仍发现模型，同时逐个实测这些模型
+    val AGNES_IMAGE_MODELS = mapOf(
+        "agnes_cn" to listOf(
+            "agnes-image-2.1-flash",
+            "agnes-image-2.5-flash"
+        ),
+        "agnes_com" to listOf(
+            "agnes-image-2.0-flash",
+            "agnes-image-2.1-flash",
+            "agnes-image-2.5-flash"
+        )
     )
 
     //agnes 文本模型（提示词兜底）
