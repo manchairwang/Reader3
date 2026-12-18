@@ -903,7 +903,21 @@ object PicGenManager {
                 ?: PicGenChannels.OMNI_HOSTS.firstOrNull { it.name == name }
             val mbv = mbvAvailableHosts[name] != false
             val schnell = host?.let { probeModelsContains("${it.base}/v1/models", it.token, "flux.2-klein-4b") } == true
-            sb.append("✓ mybestvision=${if (mbv) "✓" else "✗"} schnell=${if (schnell) "✓" else "✗"}\n")
+            //大模型对话实测：手机连上 tailscale 不代表网关可用，用与生图相同的 combo 真发一次 chat
+            var chat = "✗ 网关无响应"
+            chatHosts@ for (h in PicGenChannels.OMNI_HOSTS.filter { it.name == name }) {
+                if (!probeReachable("${h.base}/v1/models")) continue
+                for (m in PicGenChannels.PREFERRED_CHAT_COMBOS) {
+                    val r = testChat(h.base, h.token, m)
+                    if (r?.startsWith("✓") == true) {
+                        chat = "$m $r"
+                        break@chatHosts
+                    }
+                    chat = "✗ ${r ?: "超时"}"
+                }
+            }
+            sb.append("✓ mybestvision=${if (mbv) "✓" else "✗"} schnell=${if (schnell) "✓" else "✗"} " +
+                "大模型=$chat\n")
         }
         sb.append("本地生图 pony: ")
         sb.append(if (ponyActiveBase != null) "✓ $ponyActiveBase" else "✗")
