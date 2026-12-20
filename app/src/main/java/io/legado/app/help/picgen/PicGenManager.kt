@@ -921,6 +921,7 @@ object PicGenManager {
             var okModel: String? = null
             var lastRes: String? = null
             var lastModel = attempts.first()
+            var quotaMsg: String? = null
             for (m in attempts) {
                 lastModel = m
                 lastRes = testChat(base, token, m)
@@ -929,15 +930,19 @@ object PicGenManager {
                     break
                 }
                 //实测破案: sensenova /v1/models 列出幽灵模型(404 not found)与
-                //key 套餐无权限模型(quota exhausted code 8)——挨个试完全失败像渠道挂了,
-                //实际只有少数模型可用。提前终止: 明确提示而非刷满失败列表
-                if (lastRes?.contains("entitlement exhausted") == true ||
-                    lastRes?.contains("quota_exceeded") == true
+                //key 套餐无权限模型(quota exhausted code 8)——实际只有少数模型可用。
+                //记下来, 只有全部模型都失败才用它做提示(不能因单个模型限流就中断,
+                //否则排在后面的可用模型测不到, 实测 lite 可用但 deepseek-flash 429 会误报)
+                if (quotaMsg == null && (
+                        lastRes?.contains("entitlement exhausted") == true ||
+                            lastRes?.contains("quota_exceeded") == true
+                        )
                 ) {
-                    return "$siteKey: ✗ key套餐无此模型权限($m): $lastRes · /v1/models 列表含未开放模型, " +
+                    quotaMsg = "$siteKey: ✗ key套餐无此模型权限($m): $lastRes · /v1/models 列表含未开放模型, " +
                         "可用模型需在商汤控制台确认套餐范围"
                 }
             }
+            if (okModel == null && quotaMsg != null) return quotaMsg
             if (okModel != null) {
                 //文生图模型实测: 硬编码的站点可用模型 + 发现的 image 候选, 去重后逐个真实出图验证
                 val imageResults = ArrayList<String>()
@@ -2291,8 +2296,10 @@ object PicGenManager {
             val message = choices[0]?.asJsonObject?.getAsJsonObject("message")
             val text = message?.get("content")?.takeIf { !it.isJsonNull }?.asString
             //DeepSeek 等推理型模型把内容放在 reasoning_content，HTTP 200 即视为服务可用
+            //商汤 sensenova 用 reasoning 字段(不是 reasoning_content), 同样算有输出
             if (text.isNullOrEmpty()) {
-                val reasoning = message?.get("reasoning_content")?.takeIf { !it.isJsonNull }?.asString
+                val reasoning = (message?.get("reasoning_content") ?: message?.get("reasoning"))
+                    ?.takeIf { !it.isJsonNull }?.asString
                 if (!reasoning.isNullOrEmpty()) {
                     "✓ ${System.currentTimeMillis() - t0}ms(推理模型)"
                 } else {
