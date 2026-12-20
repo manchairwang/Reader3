@@ -6,6 +6,7 @@ import io.legado.app.BuildConfig
 import io.legado.app.constant.AppConst
 import io.legado.app.constant.PreferKey
 import io.legado.app.data.appDb
+import io.legado.app.help.EInkDetect
 import io.legado.app.utils.canvasrecorder.CanvasRecorderFactory
 import io.legado.app.utils.getPrefBoolean
 import io.legado.app.utils.getPrefInt
@@ -26,7 +27,9 @@ object AppConfig : SharedPreferences.OnSharedPreferenceChangeListener {
     val isCronet = appCtx.getPrefBoolean(PreferKey.cronet)
     var useAntiAlias = appCtx.getPrefBoolean(PreferKey.antiAlias)
     var userAgent: String = getPrefUserAgent()
+    val isEInkDevice = EInkDetect.isEInkDevice()
     var isEInkMode = appCtx.getPrefString(PreferKey.themeMode) == "3"
+            || appCtx.getPrefBoolean(PreferKey.eInkAdapt, isEInkDevice)
     var clickActionTL = appCtx.getPrefInt(PreferKey.clickActionTL, 2)
     var clickActionTC = appCtx.getPrefInt(PreferKey.clickActionTC, 2)
     var clickActionTR = appCtx.getPrefInt(PreferKey.clickActionTR, 1)
@@ -46,8 +49,10 @@ object AppConfig : SharedPreferences.OnSharedPreferenceChangeListener {
         when (key) {
             PreferKey.themeMode -> {
                 themeMode = appCtx.getPrefString(PreferKey.themeMode, "0")
-                isEInkMode = themeMode == "3"
+                updateEInkMode()
             }
+
+            PreferKey.eInkAdapt -> updateEInkMode()
 
             PreferKey.clickActionTL -> clickActionTL =
                 appCtx.getPrefInt(PreferKey.clickActionTL, 2)
@@ -299,6 +304,16 @@ object AppConfig : SharedPreferences.OnSharedPreferenceChangeListener {
         set(value) {
             appCtx.putPrefInt(PreferKey.barElevation, value)
         }
+
+    var eInkAdapt: Boolean
+        get() = appCtx.getPrefBoolean(PreferKey.eInkAdapt, isEInkDevice)
+        set(value) {
+            appCtx.putPrefBoolean(PreferKey.eInkAdapt, value)
+        }
+
+    private fun updateEInkMode() {
+        isEInkMode = themeMode == "3" || eInkAdapt
+    }
 
     var readUrlInBrowser: Boolean
         get() = appCtx.getPrefBoolean(PreferKey.readUrlOpenInBrowser)

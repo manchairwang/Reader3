@@ -43,6 +43,14 @@
         app:iconSpaceReserved="false" />
 
     <io.legado.app.lib.prefs.SwitchPreference
+        android:icon="@drawable/ic_cfg_theme"
+        android:key="eInkAdapt"
+        android:summary="@string/eink_adapt_summary"
+        android:title="@string/eink_adapt"
+        app:allowDividerBelow="false"
+        app:iconSpaceReserved="false" />
+
+    <io.legado.app.lib.prefs.SwitchPreference
         android:defaultValue="false"
         android:icon="@drawable/ic_cfg_web"
         android:key="webService"

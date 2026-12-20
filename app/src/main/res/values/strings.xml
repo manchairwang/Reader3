@@ -552,6 +552,8 @@
 
     <string name="e_ink_mode">E-Ink mode</string>
     <string name="e_ink_mode_detail">Remove animations and optimize the experience of using E-paper books</string>
+    <string name="eink_adapt">E-Ink adaptation</string>
+    <string name="eink_adapt_summary">Auto-detect E-Ink screens (including Onyx); applies E-Ink display optimization when on</string>
     <string name="web_menu">Web service</string>
     <string name="web_port_title">Web port</string>
     <string name="web_port_summary">Current port %s</string>
