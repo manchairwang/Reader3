@@ -103,6 +103,19 @@ open class ChangeBookSourceViewModel(application: Application) : BaseViewModel(a
 
             override fun searchSuccess(searchBook: SearchBook) {
                 searchBook.releaseHtmlData()
+                // 同一书源内同名同作者的多个结果去重，保留章节更多的一条
+                val dup = searchBooks.firstOrNull {
+                    it.origin == searchBook.origin && it.bookUrl != searchBook.bookUrl
+                        && it.name == searchBook.name && it.author == searchBook.author
+                }
+                if (dup != null) {
+                    if (chapterScore(searchBook) > chapterScore(dup)) {
+                        searchBooks.remove(dup)
+                        appDb.searchBookDao.delete(dup)
+                    } else {
+                        return
+                    }
+                }
                 appDb.searchBookDao.insert(searchBook)
                 when {
                     screenKey.isEmpty() -> searchBooks.add(searchBook)
@@ -396,8 +409,28 @@ open class ChangeBookSourceViewModel(application: Application) : BaseViewModel(a
         }
     }
 
+    private fun chapterScore(searchBook: SearchBook): Int {
+        tocMap[searchBook.primaryStr()]?.let { return it.size + 1 }
+        return if (searchBook.chapterWordCount > 0) 1 else 0
+    }
+
+    private fun dedupeBySource(list: List<SearchBook>): List<SearchBook> {
+        val result = arrayListOf<SearchBook>()
+        for (sb in list) {
+            val idx = result.indexOfFirst {
+                it.origin == sb.origin && it.name == sb.name && it.author == sb.author
+            }
+            if (idx < 0) {
+                result.add(sb)
+            } else if (chapterScore(sb) > chapterScore(result[idx])) {
+                result[idx] = sb
+            }
+        }
+        return result
+    }
+
     private fun getDbSearchBooks(): List<SearchBook> {
-        return if (screenKey.isEmpty()) {
+        return dedupeBySource(if (screenKey.isEmpty()) {
             if (AppConfig.changeSourceCheckAuthor) {
                 appDb.searchBookDao.changeSourceByGroup(
                     name, author, AppConfig.searchGroup
@@ -417,7 +450,7 @@ open class ChangeBookSourceViewModel(application: Application) : BaseViewModel(a
                     name, "", screenKey, AppConfig.searchGroup
                 )
             }
-        }
+        })
     }
 
     /**
