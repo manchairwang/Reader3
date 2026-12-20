@@ -6,7 +6,7 @@ VER="${1:-$(grep -oP 'def version = "\K[0-9.]+' app/build.gradle)}"
 SRC_REL=$(ls -t "D:/Prj/ReaderWithPic/Reader3Pic/app/build/outputs/apk/app/release/legado_app_${VER}."*.apk 2>/dev/null | head -1)
 SRC_DBG=$(ls -t "D:/Prj/ReaderWithPic/Reader3Pic/app/build/outputs/apk/app/debug/legado_app_${VER}."*.apk 2>/dev/null | head -1)
 SRC="${SRC_REL:-$SRC_DBG}"
-if [ -n "$SRC_REL" ]; then PKG=io.legado.app.release; else PKG=io.legado.app.debug; fi
+if [ -n "$SRC_REL" ]; then PKG=io.legado.app.r3p; else PKG=io.legado.app.debug; fi
 DEST_DIR='W:/Others/Incoming/PRJ/Reader3pic'
 HIST_DIR="$DEST_DIR/History"
 DEST="$DEST_DIR/Reader3Pic_Android_${VER}.apk"
