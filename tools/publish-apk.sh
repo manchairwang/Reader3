@@ -3,7 +3,10 @@
 # 用法: tools/publish-apk.sh [版本号]  (缺省从 app/build.gradle 取)
 set -e
 VER="${1:-$(grep -oP 'def version = "\K[0-9.]+' app/build.gradle)}"
-SRC=$(ls -t "D:/Prj/ReaderWithPic/Reader3Pic/app/build/outputs/apk/app/debug/legado_app_${VER}."*.apk 2>/dev/null | head -1)
+SRC_REL=$(ls -t "D:/Prj/ReaderWithPic/Reader3Pic/app/build/outputs/apk/app/release/legado_app_${VER}."*.apk 2>/dev/null | head -1)
+SRC_DBG=$(ls -t "D:/Prj/ReaderWithPic/Reader3Pic/app/build/outputs/apk/app/debug/legado_app_${VER}."*.apk 2>/dev/null | head -1)
+SRC="${SRC_REL:-$SRC_DBG}"
+if [ -n "$SRC_REL" ]; then PKG=io.legado.app.release; else PKG=io.legado.app.debug; fi
 DEST_DIR='W:/Others/Incoming/PRJ/Reader3pic'
 HIST_DIR="$DEST_DIR/History"
 DEST="$DEST_DIR/Reader3Pic_Android_${VER}.apk"
@@ -32,7 +35,7 @@ DEV="${EMU_IP:+$EMU_IP:5555}"
 if [ -n "$DEV" ]; then
   adb connect "$DEV" >/dev/null 2>&1
   adb -s "$DEV" install -r "$(cygpath -w "$SRC" 2>/dev/null || echo "$SRC")" 2>&1 | tail -1 && \
-    adb -s "$DEV" shell am start -n io.legado.app.debug/io.legado.app.ui.welcome.WelcomeActivity >/dev/null 2>&1 && \
+    adb -s "$DEV" shell am start -n "$PKG/io.legado.app.ui.welcome.WelcomeActivity" >/dev/null 2>&1 && \
     echo "已安装并启动(模拟器 $DEV)" || echo "模拟器未装(可能离线)"
 else
   echo "模拟器未装(未找到 VM IP)"
