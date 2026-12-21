@@ -2232,9 +2232,22 @@ object PicGenManager {
             }
         }
         if (tasks.isEmpty()) return null
-        @Suppress("UNCHECKED_CAST")
-        return raceFirst(tasks.map { genScope.async { it() } }) { it != null } as? String
+        //省请求(2026-12-21): 文本摘要也改顺序单发, 不再多任务并发竞速;
+        //上次成功者排最前, 单发失败才轮下一个, CHAT_WAIT_MS 约束总时长
+        val ordered = tasks.sortedByDescending { it.javaClass.name == lastChatWinner }
+        for (t in ordered) {
+            val r = withTimeoutOrNull(CHAT_WAIT_MS) { t() }
+            if (r != null) {
+                lastChatWinner = t.javaClass.name
+                return r
+            }
+        }
+        return null
     }
+
+    //最近一次成功的 chat 任务类名(顺序调度粘住胜者)
+    @Volatile
+    private var lastChatWinner: String? = null
 
     private suspend fun chatOnce(base: String, token: String, model: String, prompt: String): String? {
         val rkey = "chat:$base:$model"
@@ -2375,19 +2388,7 @@ object PicGenManager {
         val families = ArrayList<suspend () -> Pair<ByteArray, String>?>()
         val userAgnesKeys = userKeys(PicGenConfig.agnesKeysCn).isNotEmpty() || userKeys(PicGenConfig.agnesKeysCom).isNotEmpty()
         if (userAgnesKeys) {
-            //原来"内网网关可达就禁 agnes 直连"实测是反的: 网关 mybestvision 110~330s,
-            //agnes-image-2.1-flash 实测 10~18s, 禁掉快的留下慢的 → 就绪率永远上不去。
-            //改为对冲: 网关实测≤30s 才让它先跑 6s(赢则延迟中的 agnes 被取消, 不烧配额);
-            //网关实测慢就不等, agnes 立刻起跑
-            val omniEta = PicGenChannels.OMNI_HOSTS
-                .flatMap { h -> PicGenChannels.OMNI_IMAGE_MODELS.map { m -> avgModelTimeMs(h.name, m) } }
-                .filter { it > 0 }.minOrNull() ?: 0L
-            val hedge = if (internalReachable && omniUsable() && omniEta in 1 until 30_000L)
-                AGNES_HEDGE_DELAY_MS else 0L
-            families.add {
-                if (hedge > 0L) kotlinx.coroutines.delay(hedge)
-                imageAgnes(prompt)
-            }
+            families.add { imageAgnes(prompt) }
         }
         //omni 族：连败禁用期内跳过, 5 分钟后由重试/探活恢复
         if ((PicGenConfig.channelOmniWin || PicGenConfig.channelOmniCat) && omniAlive()) {
@@ -2414,24 +2415,31 @@ object PicGenManager {
                 families.add { localTxt2Img(base, prompt.take(PROMPT_MAX))?.let { it to "qwen@local" } }
             }
         }
+        //省请求(用户 2026-12-21): 一个文本不再同时打多家渠道烧额度。
+        //改为顺序试: 按"上次成功渠道优先, 其余按实测 ETA 升序", 单渠道单发;
+        //一家失败(或超时)才轮到下一家。RACE_TIMEOUT_MS 仍约束整场总时长。
         if (families.isEmpty()) throw IllegalStateException(
             if (internalReachable) "没有启用任何生图渠道"
             else "无可用渠道: 内网(win/cat)不可达, 请在配置窗口填写 sensenova/agnes/nim 的 key"
         )
-        //开场先探一轮：全部渠道都在冷却/下线时立即报真实原因，别伪装成超时
         val t0 = System.currentTimeMillis()
-        val result = withTimeoutOrNull(RACE_TIMEOUT_MS) {
-            raceFirst(families.map { genScope.async { it() } }) { it != null }
+        //上次成功渠道排最前(粘住胜者, 大多数时候 1 个请求出图)
+        val ordered = families.sortedByDescending { it.javaClass.name == lastWinnerFamily }
+        for (fam in ordered) {
+            if (System.currentTimeMillis() - t0 >= RACE_TIMEOUT_MS) break
+            val remain = RACE_TIMEOUT_MS - (System.currentTimeMillis() - t0)
+            val r = withTimeoutOrNull(remain.coerceAtLeast(1L)) { fam() }
+            if (r != null) {
+                lastWinnerFamily = fam.javaClass.name
+                return r
+            }
         }
-        @Suppress("UNCHECKED_CAST")
-        return (result as? Pair<ByteArray, String>)
-            ?: throw IllegalStateException(
-                if (System.currentTimeMillis() - t0 >= RACE_TIMEOUT_MS)
-                    "生图超时(${RACE_TIMEOUT_MS / 1000}s)"
-                else
-                    "所有渠道暂不可用(冷却中,稍后自动恢复)"
-            )
+        throw IllegalStateException("生图超时(${RACE_TIMEOUT_MS / 1000}s)")
     }
+
+    //最近一次出图成功的 family 类名(顺序调度粘住胜者, 避免每次从最慢家开始)
+    @Volatile
+    private var lastWinnerFamily: String? = null
 
     //轮换计数器：NIM 组合起点
     @Volatile
@@ -2516,20 +2524,15 @@ object PicGenManager {
             }
         }
         if (candidates.isEmpty()) return null
-        val wave = candidates.sortedBy { it.fourth }.take(minOf(AGNES_WAVE, candidates.size))
-        val tasks = wave.map { (base, tk, siteKey, _) ->
-            val models = PicGenChannels.AGNES_IMAGE_MODELS[siteKey].orEmpty()
-            val model = fastestModel(base, models, agnesRR)
-            genScope.async {
-                imageOpenai(base, tk, model, prompt)?.let { (bytes, m) -> bytes to "${m}@${siteKey}" }
-            }
-        }
-        agnesRR++
-        @Suppress("UNCHECKED_CAST")
-        return raceFirst(tasks) { it != null } as? Pair<ByteArray, String>
+        //省请求: 不再一波多 key 并发竞速, 只取实测最快的 1 个 key×模型单发;
+        //失败由上层 generateImage 顺序轮到下一渠道, 同渠道下轮再轮换 key
+        val (base, tk, siteKey, _) = candidates.minByOrNull { it.fourth }!!
+        val models = PicGenChannels.AGNES_IMAGE_MODELS[siteKey].orEmpty()
+        val model = fastestModel(base, models, agnesRR++)
+        return imageOpenai(base, tk, model, prompt)?.let { (bytes, m) -> bytes to "${m}@${siteKey}" }
     }
 
-    /** NIM 生图：用户 key × 发现/兜底模型，一波最多 6 个组合竞速 */
+    /** NIM 生图：用户 key × 发现/兜底模型，轮换取 1 个组合单发(省请求) */
     private suspend fun imageNim(prompt: String): Pair<ByteArray, String>? {
         val keys = userKeys(PicGenConfig.nimKeys)
         if (keys.isEmpty()) return null
@@ -2539,21 +2542,14 @@ object PicGenManager {
         val combos = ArrayList<Pair<String, String>>() //model, token
         keys.forEach { tk -> models.forEach { m -> combos.add(m to tk) } }
         if (combos.isEmpty()) return null
-        val off = nimRR % combos.size
-        nimRR++
-        val tasks = (0 until minOf(6, combos.size)).map { i ->
-            val (model, tk) = combos[(off + i) % combos.size]
-            genScope.async {
-                imageOpenai(base, tk, model, prompt)?.let { (bytes, m) -> bytes to "${m}@nim" }
-            }
-        }
-        @Suppress("UNCHECKED_CAST")
-        return raceFirst(tasks) { it != null } as? Pair<ByteArray, String>
+        val (model, tk) = combos[nimRR++ % combos.size]
+        return imageOpenai(base, tk, model, prompt)?.let { (bytes, m) -> bytes to "${m}@nim" }
     }
 
     /** SenseNova 生图：仅在 /v1/models 发现到文生图模型时参与 */
     private suspend fun imageSensenova(prompt: String): Pair<ByteArray, String>? {
-        val tasks = ArrayList<suspend () -> Pair<ByteArray, String>?>()
+        //省请求: 全部 key×model 组成候选池, 每次轮换只单发 1 个组合(实测最快优先)
+        val candidates = ArrayList<Triple<String, String, String>>() //base, key, model
         for (site in PicGenChannels.SENSENOVA_SITES) {
             val custom = if (site.key == "sensenova_cn") PicGenConfig.sensenovaKeysCn else PicGenConfig.sensenovaKeysCom
             val keys = userKeys(custom)
@@ -2561,36 +2557,24 @@ object PicGenManager {
             val svc = svcCache[site.key]
             val models = svc?.image?.takeIf { it.isNotEmpty() } ?: continue
             val base = site.base
-            snRR++
-            //调度: 每 key 用该站实测最快的 2 个模型(无数据按 snRR 轮换采样)
             keys.take(2).forEach { tk ->
-                val first = fastestModel(base, models, snRR)
-                val second = models.filter { it != first }.let {
-                    if (it.isEmpty()) first else fastestModel(base, it, snRR + 1)
-                }
-                listOf(first, second).distinct().forEach { model ->
-                    tasks.add {
-                        //u 系列等 /v1/images/generations 不支持的模型: OpenAI 格式失败后走 message 端点
-                        val r = imageOpenai(base, tk, model, prompt)
-                            ?: imageViaChat(base, tk, model, prompt)
-                        r?.let { (bytes, m) -> bytes to "${m}@${site.key}" }
-                    }
-                }
+                models.forEach { m -> candidates.add(Triple(base, tk, m)) }
             }
         }
-        if (tasks.isEmpty()) return null
-        @Suppress("UNCHECKED_CAST")
-        return raceFirst(tasks.map { genScope.async { it() } }) { it != null } as? Pair<ByteArray, String>
+        if (candidates.isEmpty()) return null
+        val pool = candidates.sortedBy { avgModelTimeMs(it.first, it.second).let { e -> if (e > 0) e else ETA_UNKNOWN_MS } }
+        val idx = snRR++ % pool.size
+        val (base, tk, model) = pool[idx]
+        //u 系列等 /v1/images/generations 不支持的模型: OpenAI 格式失败后走 message 端点
+        val r = imageOpenai(base, tk, model, prompt)
+            ?: imageViaChat(base, tk, model, prompt)
+        return r?.let { (bytes, m) -> bytes to "${m}@sensenova" }
     }
 
     private suspend fun imageOmniroute(prompt: String): Pair<ByteArray, String>? {
-        //mybestvision 优先: 单场竞速内 mybestvision 先起跑, schnell 延迟 8s 加入
-        //(mybestvision win 实测 6.4s 出图, 8s 延迟=胜出后 schnell 根本不起跑, 省配额;
-        // 但 mybestvision 全卡死时 schnell 8s 后仍在同一场竞速内兜底——
-        // 1.2.85 的两轮串行是错的: 第一轮卡住时外层 RACE_TIMEOUT 到点, schnell 永远轮不到)
-        //探活已确认该 host 无 mybestvision 时, 其 mbv 任务不排(models 列表不含=上游未挂载)
-        val mbvTasks = ArrayList<suspend () -> Pair<ByteArray, String>?>()
-        val schnellTasks = ArrayList<suspend () -> Pair<ByteArray, String>?>()
+        //省请求: 不再多 host×多模型并发竞速, 按实测 ETA 升序单发;
+        //mybestvision 优先(实测最快), 失败才轮到 schnell。ETA 未知模型排最后
+        val candidates = ArrayList<Triple<String, suspend () -> Pair<ByteArray, String>?, Long>>() //tag, task, eta
         for (host in PicGenChannels.OMNI_HOSTS) {
             if (host.name == "win-local") continue
             val chOn = if (host.name == "cat") PicGenConfig.channelOmniCat else PicGenConfig.channelOmniWin
@@ -2598,23 +2582,14 @@ object PicGenManager {
             val mbvOk = mbvAvailableHosts[host.name] != false  //未检测过按可用处理
             for (m in PicGenChannels.OMNI_IMAGE_MODELS) {
                 if (m == "mybestvision" && !mbvOk) continue
-                val task: suspend () -> Pair<ByteArray, String>? = {
-                    omniOnce(host.base, host.token, host.name, m, prompt)
-                }
-                if (m == "mybestvision") mbvTasks.add(task) else schnellTasks.add(task)
+                val eta = avgModelTimeMs(host.name, m).let { if (it > 0) it else ETA_UNKNOWN_MS }
+                candidates.add(Triple("${host.name}:$m", { omniOnce(host.base, host.token, host.name, m, prompt) }, eta))
             }
         }
-        if (mbvTasks.isEmpty() && schnellTasks.isEmpty()) return null
-        val deferred = ArrayList<Deferred<Any?>>()
-        mbvTasks.forEach { deferred.add(genScope.async { it() }) }
-        if (mbvTasks.isNotEmpty() && schnellTasks.isNotEmpty()) {
-            //schnell 延迟加入竞速
-            deferred.add(genScope.async { kotlinx.coroutines.delay(8_000L); schnellTasks.firstOrNull()?.invoke() })
-        } else {
-            schnellTasks.forEach { deferred.add(genScope.async { it() }) }
-        }
-        @Suppress("UNCHECKED_CAST")
-        return raceFirst(deferred) { it != null } as? Pair<ByteArray, String>
+        if (candidates.isEmpty()) return null
+        val (tag, task, _) = candidates.minByOrNull { it.third }!!
+        LogUtils.d(TAG, "omni 单发: $tag")
+        return task()
     }
 
     /** 单个 omni host×model 生图：失败记冷却，成功记 rkey+轮换 */
