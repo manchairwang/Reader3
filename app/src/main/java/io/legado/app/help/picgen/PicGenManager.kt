@@ -2076,7 +2076,9 @@ object PicGenManager {
                     withContext(Dispatchers.Main + NonCancellable) {
                         //预期内的暂态(渠道冷却/无key/超时)显示等待提示而非"失败",
                         //只有业务型失败(HTTP 4xx/黑图等)才标"失败"——避免打开书满屏 exception 观感
-                        val msg = e.message ?: "未知错误"
+                        //未知错误兜底: message 为 null 的异常(如 NPE)带上异常类名,
+                        //手机排障不再两眼一抹黑
+                        val msg = e.message ?: "${e.javaClass.simpleName}(无错误信息)"
                         val transient = msg.contains("冷却中") || msg.contains("没有启用") ||
                             msg.contains("无可用渠道") || msg.contains("需先配置") ||
                             msg.contains("生图超时") || msg.contains("全渠道失败")
