@@ -2383,63 +2383,85 @@ object PicGenManager {
         return null
     }
 
-    // ---- 生图：agnes/sensenova/NIM/omni 多族并行竞速，最先成功赢；本地 pony/qwen 探活后用 ----
+    // ---- 生图：渠道顺序单发(省请求), 上次成功者优先; 本地 pony/qwen 探活后用 ----
     private suspend fun generateImage(prompt: String): Pair<ByteArray, String> {
-        val families = ArrayList<suspend () -> Pair<ByteArray, String>?>()
+        val families = ArrayList<Pair<String, suspend () -> Pair<ByteArray, String>?>>()
         val userAgnesKeys = userKeys(PicGenConfig.agnesKeysCn).isNotEmpty() || userKeys(PicGenConfig.agnesKeysCom).isNotEmpty()
         if (userAgnesKeys) {
-            families.add { imageAgnes(prompt) }
+            families.add("agnes" to { imageAgnes(prompt) })
         }
         //omni 族：连败禁用期内跳过, 5 分钟后由重试/探活恢复
         if ((PicGenConfig.channelOmniWin || PicGenConfig.channelOmniCat) && omniAlive()) {
-            families.add { imageOmniroute(prompt) }
+            families.add("omni" to { imageOmniroute(prompt) })
         }
         //NIM 族：填了 key 即参与
         if (userKeys(PicGenConfig.nimKeys).isNotEmpty()) {
-            families.add { imageNim(prompt) }
+            families.add("nim" to { imageNim(prompt) })
         }
         //SenseNova 族：发现到文生图模型才参与
         if (userKeys(PicGenConfig.sensenovaKeysCn).isNotEmpty() ||
             userKeys(PicGenConfig.sensenovaKeysCom).isNotEmpty()
         ) {
-            families.add { imageSensenova(prompt) }
+            families.add("sensenova" to { imageSensenova(prompt) })
         }
         //本地族：后台探活可达才参与（本机或 tailscale win 机）
         if (PicGenConfig.channelPony) {
             ponyActiveBase?.let { base ->
-                families.add { localTxt2Img(base, PromptBuilder.buildPonyPrompt(prompt))?.let { it to "pony@local" } }
+                families.add("pony" to { localTxt2Img(base, PromptBuilder.buildPonyPrompt(prompt))?.let { it to "pony@local" } })
             }
         }
         if (PicGenConfig.channelQwen) {
             qwenActiveBase?.let { base ->
-                families.add { localTxt2Img(base, prompt.take(PROMPT_MAX))?.let { it to "qwen@local" } }
+                families.add("qwen" to { localTxt2Img(base, prompt.take(PROMPT_MAX))?.let { it to "qwen@local" } })
             }
         }
         //省请求(用户 2026-12-21): 一个文本不再同时打多家渠道烧额度。
-        //改为顺序试: 按"上次成功渠道优先, 其余按实测 ETA 升序", 单渠道单发;
-        //一家失败(或超时)才轮到下一家。RACE_TIMEOUT_MS 仍约束整场总时长。
+        //顺序试: 上次成功渠道优先; 刚失败(60s内)的渠道降级到队尾; 单渠道单发,
+        //一家失败才轮到下一家。RACE_TIMEOUT_MS 约束整场总时长。
         if (families.isEmpty()) throw IllegalStateException(
             if (internalReachable) "没有启用任何生图渠道"
             else "无可用渠道: 内网(win/cat)不可达, 请在配置窗口填写 sensenova/agnes/nim 的 key"
         )
         val t0 = System.currentTimeMillis()
-        //上次成功渠道排最前(粘住胜者, 大多数时候 1 个请求出图)
-        val ordered = families.sortedByDescending { it.javaClass.name == lastWinnerFamily }
-        for (fam in ordered) {
+        val now0 = System.currentTimeMillis()
+        //粘住胜者优先, 近期失败的降级队尾
+        val ordered = families.sortedWith(
+            compareByDescending<Pair<String, *>> { it.first == lastWinnerFamily }
+                .thenBy { (familyFailAt[it.first] ?: 0L) > now0 - 60_000L }
+        )
+        val errors = ArrayList<String>()
+        for ((tag, fam) in ordered) {
             if (System.currentTimeMillis() - t0 >= RACE_TIMEOUT_MS) break
             val remain = RACE_TIMEOUT_MS - (System.currentTimeMillis() - t0)
-            val r = withTimeoutOrNull(remain.coerceAtLeast(1L)) { fam() }
+            val r = try {
+                withTimeoutOrNull(remain.coerceAtLeast(1L)) { fam() }
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                errors.add("$tag: ${e.message ?: e.javaClass.simpleName}")
+                null
+            }
             if (r != null) {
-                lastWinnerFamily = fam.javaClass.name
+                lastWinnerFamily = tag
+                familyFailAt.remove(tag)
                 return r
             }
+            familyFailAt[tag] = System.currentTimeMillis()
+            errors.add("$tag: ${familyLastError[tag] ?: "无响应"}")
+            evoLog("生图渠道失败[$tag]: ${familyLastError[tag] ?: "无响应"}")
         }
-        throw IllegalStateException("生图超时(${RACE_TIMEOUT_MS / 1000}s)")
+        throw IllegalStateException(
+            if (errors.isEmpty()) "生图超时(${RACE_TIMEOUT_MS / 1000}s)"
+            else "全渠道失败: ${errors.joinToString("; ").take(120)}"
+        )
     }
 
-    //最近一次出图成功的 family 类名(顺序调度粘住胜者, 避免每次从最慢家开始)
+    //最近一次出图成功的渠道(顺序调度粘住胜者)
     @Volatile
     private var lastWinnerFamily: String? = null
+
+    //渠道最近失败时间(60s 内降级到队尾)与最近一次错误信息(诊断用)
+    private val familyFailAt = ConcurrentHashMap<String, Long>()
+    private val familyLastError = ConcurrentHashMap<String, String>()
 
     //轮换计数器：NIM 组合起点
     @Volatile
@@ -2481,10 +2503,12 @@ object PicGenManager {
             if (data == null) {
                 //超时(>=75s 但 <90s 慢阈值)不立刻下线,交由调用方记录;直接失败冷却
                 recordFailure(rkey)
+                familyLastError[familyTagFor(base)] = "$model 生图超时(${IMG_TIMEOUT_MS / 1000}s)"
                 return null
             }
             val item = parseImageResponse(data) ?: run {
                 recordFailure(rkey)
+                familyLastError[familyTagFor(base)] = "$model 响应无图(${data.take(60)})"
                 return null
             }
             recordSuccess(rkey)
@@ -2502,12 +2526,21 @@ object PicGenManager {
             val cost = System.currentTimeMillis() - t0
             //真实慢失败(超时/挂起)计入模型耗时样本, 让调度器下次跳过该模型
             if (cost >= 5_000L) recordModelTime(base, model, cost)
+            familyLastError[familyTagFor(base)] = "$model ${e.message ?: e.javaClass.simpleName}"
             null
         } finally {
             //竞速中被取消/慢完成也记一笔：>SLOW_MS 连 COMBO_SLOW_MAX 次下线
             val cost = System.currentTimeMillis() - t0
             if (cost >= COMBO_SLOW_MS) comboSlow(c)
         }
+    }
+
+    //base → 渠道 tag(agnes/nim/sensenova/omni), familyLastError 的 key
+    private fun familyTagFor(base: String): String = when {
+        base.contains("agnes") -> "agnes"
+        base.contains("sensenova") -> "sensenova"
+        base.contains("nvidia") -> "nim"
+        else -> base
     }
 
     private suspend fun imageAgnes(prompt: String): Pair<ByteArray, String>? {
@@ -2657,6 +2690,7 @@ object PicGenManager {
                 LogUtils.d(TAG, "omni $up 连败$streak 次, 禁用 ${OMNI_DISABLE_MS / 1000}s, 放行用户 key 渠道")
             }
             LogUtils.d(TAG, "omni fail: $hostName $model ${e.message}")
+            familyLastError["omni"] = "$hostName:$model ${e.message ?: e.javaClass.simpleName}"
             null
         }
     }
