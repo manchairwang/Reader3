@@ -512,6 +512,27 @@ object BookHelp {
             else oldDurChapterIndex * oldChapterListSize / newChapterSize
         val min = max(0, min(oldDurChapterIndex, durIndex) - 10)
         val max = min(newChapterSize - 1, max(oldDurChapterIndex, durIndex) + 10)
+        // 各站章节顺序不同(插公告/分卷/缺章), 按位置±10窗口找会错位:
+        // 章号+标题都要对上。全目录按章号找, 章号命中的候选再比标题相似度, 取最优
+        var bothIndex = -1
+        var bothSim = 0.0
+        if (oldChapterNum > 0) {
+            for (i in newChapterList.indices) {
+                if (getChapterNum(newChapterList[i].title) != oldChapterNum) continue
+                if (oldName.isEmpty()) {
+                    bothIndex = i
+                    break
+                }
+                val sim = jaccardSimilarity.apply(
+                    oldName, getPureChapterName(newChapterList[i].title)
+                )
+                if (sim > bothSim) {
+                    bothSim = sim
+                    bothIndex = i
+                }
+            }
+            if (bothIndex >= 0 && (oldName.isEmpty() || bothSim >= 0.5)) return bothIndex
+        }
         var nameSim = 0.0
         var newIndex = 0
         var newNum = 0
@@ -538,6 +559,7 @@ object BookHelp {
                 }
             }
         }
+        if (bothIndex >= 0) return bothIndex  //章号命中但标题相似度不足时, 章号优先于位置回退
         return if (nameSim > 0.96 || abs(newNum - oldChapterNum) < 1) {
             newIndex
         } else {
