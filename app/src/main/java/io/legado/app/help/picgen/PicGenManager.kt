@@ -785,7 +785,7 @@ object PicGenManager {
             }
             if (data == null) return ModelsDiscovery(null, code, if (code == null) "超时" else null)
             val obj = parseJson(data) ?: return ModelsDiscovery(null, code, "解析失败")
-            val arr = obj.getAsJsonArray("data") ?: return ModelsDiscovery(null, code, "无data")
+            val arr = obj.safeArr("data") ?: return ModelsDiscovery(null, code, "无data")
             val ids = ArrayList<String>()
             val imageIds = ArrayList<String>()
             arr.forEach { it ->
@@ -793,7 +793,7 @@ object PicGenManager {
                 val id = o.get("id")?.takeIf { s -> !s.isJsonNull }?.asString ?: return@forEach
                 //列表自带 output_modalities 含 image → 该模型是生图模型(商汤 u 系列名字里没
                 //image 字样, 只靠名字正则会漏); 名字含 image 等关键字的也照记
-                val mods = o.getAsJsonArray("output_modalities")
+                val mods = o.safeArr("output_modalities")
                     ?.mapNotNull { m -> m.takeIf { !it.isJsonNull }?.asString }
                     ?: emptyList()
                 val caps = o.get("capabilities")?.asJsonArray
@@ -1238,7 +1238,7 @@ object PicGenManager {
                         applyKnobs(mc, hp, fl, bs)
                         //执行改进库措施
                         val results = ArrayList<String>()
-                        obj.getAsJsonArray("measures")?.forEach { el ->
+                        obj.safeArr("measures")?.forEach { el ->
                             val m = runCatching { el.asJsonObject }.getOrNull() ?: return@forEach
                             val id = m.get("id")?.asString ?: return@forEach
                             val arg = m.get("arg")?.asInt ?: 0
@@ -1828,7 +1828,7 @@ object PicGenManager {
         try {
             if (!statsFile.exists()) return
             val obj = parseJson(statsFile.readText()) ?: return
-            obj.getAsJsonObject("models")?.entrySet()?.forEach { (k, v) ->
+            obj.safeObj("models")?.entrySet()?.forEach { (k, v) ->
                 val arr = v.asJsonArray ?: return@forEach
                 val q = modelTimes.getOrPut(k) { ArrayDeque(5) }
                 synchronized(q) {
@@ -1839,7 +1839,7 @@ object PicGenManager {
                 //让渠道先试探, 新样本自然刷新(修复 qwen 重启后仍被历史永久禁用的死锁)
                 modelSampleAt[k] = 0L
             }
-            obj.getAsJsonArray("reads")?.forEach { e -> if (!e.isJsonNull) recordPageRead(e.asLong) }
+            obj.safeArr("reads")?.forEach { e -> if (!e.isJsonNull) recordPageRead(e.asLong) }
             //自改进跨重启: 上一轮进化好的旋钮直接恢复, 否则每次启动都从默认值重新震荡
             obj.get("knobs")?.asString?.split(",")?.mapNotNull { it.toIntOrNull() }
                 ?.takeIf { it.size == 4 }
@@ -2079,13 +2079,19 @@ object PicGenManager {
                         //未知错误兜底: message 为 null 的异常(如 NPE)带上异常类名,
                         //手机排障不再两眼一抹黑
                         val msg = e.message ?: "${e.javaClass.simpleName}(无错误信息)"
+                        //栈顶业务帧进文案: 手机端报 ClassCastException 时一轮就定位到抛出行
+                        val frame = e.stackTrace.firstOrNull { it.className.startsWith("io.legado") }
+                            ?.let { "${it.className.substringAfterLast('.')}.${it.methodName}:${it.lineNumber}" } ?: ""
                         val transient = msg.contains("冷却中") || msg.contains("没有启用") ||
                             msg.contains("无可用渠道") || msg.contains("需先配置") ||
                             msg.contains("生图超时") || msg.contains("全渠道失败")
                         if (transient) {
                             onStatus?.invoke(cacheKey, "渠道暂忙，稍后自动重试…")
                         } else {
-                            onStatus?.invoke(cacheKey, "失败（点击复制）: ${msg.take(40)}")
+                            onStatus?.invoke(
+                                cacheKey,
+                                "失败（点击复制）: ${msg.take(80)}" + if (frame.isNotEmpty()) " @$frame" else ""
+                            )
                         }
                         //失败页立即标 predictedMiss: 显示层会优先上本段共享通用图,
                         //而不是只显示错误——退避期后重排成功了再换真图(原逻辑失败页
@@ -2299,8 +2305,8 @@ object PicGenManager {
             val obj = parseJson(data) ?: throw IllegalStateException("chat 响应解析失败")
             //content 可能是数组(多模态格式)或数字, asString 直接抛异常;
             //runCatching 兜住按无输出处理(交由 fallback)
-            val text = obj.getAsJsonArray("choices")?.get(0)?.asJsonObject
-                ?.getAsJsonObject("message")?.get("content")
+            val text = obj.safeArr("choices")?.get(0)?.let { runCatching { it.asJsonObject }.getOrNull() }
+                ?.safeObj("message")?.get("content")
                 ?.let { runCatching { it.takeIf { c -> !c.isJsonNull }?.asString }.getOrNull() } ?: ""
             recordSuccess(rkey)
             comboSuccess(c)
@@ -2334,12 +2340,12 @@ object PicGenManager {
                 postJsonRequest("$base/v1/chat/completions", body, token)
             } ?: return "超时"
             val obj = parseJson(data) ?: return "响应解析失败: ${data.take(120)}"
-            val choices = obj.getAsJsonArray("choices") ?: run {
+            val choices = obj.safeArr("choices") ?: run {
                 //非200响应体进进化日志: 排查模拟器与直连环境差异(实测 com 站模拟器内404而直连200)
                 evoLog("testChat 404详情: $base $model → ${data.take(200)}")
                 return "无choices(${data.take(60)})"
             }
-            val message = choices[0]?.asJsonObject?.getAsJsonObject("message")
+            val message = choices[0]?.let { runCatching { it.asJsonObject }.getOrNull() }?.safeObj("message")
             //content/reasoning 可能是数组等多模态格式, asString 会抛异常——runCatching 兜住
             fun str(e: com.google.gson.JsonElement?): String? =
                 e?.takeIf { !it.isJsonNull }?.let { runCatching { it.asString }.getOrNull() }
@@ -2503,9 +2509,16 @@ object PicGenManager {
         val deferreds = rest.mapIndexed { i, (tag, fam) ->
             genScope.async {
                 if (i > 0) kotlinx.coroutines.delay((HEDGE_STEP_MS * 2 / 5) * i)
-                fam()?.also {
-                    lastWinnerFamily = tag
-                    clearFamilyFail(tag)
+                //阶段1有 try, 阶段2原来没有: 任一渠道抛异常会经 raceFirst.await 冒泡杀掉整场竞速
+                try {
+                    fam()?.also {
+                        lastWinnerFamily = tag
+                        clearFamilyFail(tag)
+                    }
+                } catch (e: Exception) {
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    errors.add("$tag: ${e.message ?: e.javaClass.simpleName}")
+                    null
                 }
             }
         }
@@ -2853,7 +2866,7 @@ object PicGenManager {
                 recordFailure(rkey)
                 return null
             }
-            val b64 = obj.getAsJsonArray("images")?.get(0)?.asString
+            val b64 = obj.safeArr("images")?.get(0)?.let { runCatching { it.asString }.getOrNull() }
             if (b64 != null) {
                 recordSuccess(rkey)
                 comboSuccess(c)
@@ -3055,7 +3068,7 @@ object PicGenManager {
         //防 CCE(手机实测 "失败: ClassCastException"): data 数组元素可能是字符串等
         //非对象(错误响应体/代理干扰), arr[0].asJsonObject 直接抛 ClassCastException
         //一路冒泡到 genFor 显示失败。统一 runCatching, 失败按"响应无图"处理
-        val arr = obj.getAsJsonArray("data")
+        val arr = obj.safeArr("data")
         if (arr != null && arr.size() > 0) {
             val item = runCatching { arr[0].asJsonObject }.getOrNull()
             val b64 = item?.get("b64_json")?.takeIf { !it.isJsonNull }
@@ -3070,7 +3083,7 @@ object PicGenManager {
             }
         }
         //NIM 原生格式：{"artifacts":[{"base64":"…"}]}
-        val arts = obj.getAsJsonArray("artifacts")
+        val arts = obj.safeArr("artifacts")
         if (arts != null && arts.size() > 0) {
             val b64 = runCatching { arts[0].asJsonObject }.getOrNull()
                 ?.get("base64")?.takeIf { !it.isJsonNull }
@@ -3364,4 +3377,12 @@ object PicGenManager {
             null
         }
     }
+
+    //Gson 的 getAsJsonArray(name)/getAsJsonObject(name) 是 (JsonArray)members[name] 强转,
+    //成员类型不符直接 ClassCastException(手机实测报错来源)。统一走安全取值
+    private fun JsonObject.safeArr(name: String): JsonArray? =
+        runCatching { getAsJsonArray(name) }.getOrNull()
+
+    private fun JsonObject.safeObj(name: String): JsonObject? =
+        runCatching { getAsJsonObject(name) }.getOrNull()
 }
