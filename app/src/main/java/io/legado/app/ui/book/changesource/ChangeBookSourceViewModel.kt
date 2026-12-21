@@ -90,9 +90,10 @@ open class ChangeBookSourceViewModel(application: Application) : BaseViewModel(a
         comparatorBase.thenBy { it.originOrder }
     }
     private val wordCountComparator by lazy {
-        comparatorBase.thenByDescending { it.chapterWordCount > 1000 }
-            .thenByDescending { getChapterNum(it.chapterWordCountText) }
-            .thenByDescending { it.chapterWordCount }
+        //当前章字数多的排前面, 没取到字数(-1)的排后面; 同字数再按评分书源排序
+        compareByDescending<SearchBook> { it.chapterWordCount }
+            .thenByDescending { getBookScore(it) }
+            .thenByDescending { SourceConfig.getSourceScore(it.origin) }
             .thenBy { it.originOrder }
     }
     private var task: Job? = null
