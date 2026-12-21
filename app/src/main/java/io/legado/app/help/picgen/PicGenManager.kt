@@ -2887,15 +2887,15 @@ object PicGenManager {
     }
 
     // 同一模型(host+model)生图限流: 短时间对同一模型发太多请求会被上游限流,
-    // 导致整批无响应且白烧额度。同模型两次请求至少间隔 6s;
-    // 但要给"限时取消"让路: 等待超过 10s 直接放弃(返回 false, 调用方换渠道/模型),
-    // 避免阶段2错峰起跑后全员卡在闸门口, 整场超时
+    // 导致整批无响应且白烧额度。同模型两次请求至少隔 6s(并发排队等, 不放弃);
+    // 排队超 30s 放弃换渠道——1.3.16 的 10s 放弃让 5 并发预取全部瞬间自杀
+    // (实测日志满屏"限流排队超限", 就绪率归零)
     private const val IMAGE_MODEL_MIN_INTERVAL_MS = 6_000L
-    private const val IMAGE_MODEL_GATE_MAX_WAIT_MS = 10_000L
+    private const val IMAGE_MODEL_GATE_MAX_WAIT_MS = 30_000L
     private val imageModelLastAt = ConcurrentHashMap<String, Long>()
     private val imageModelGateLock = Any()
 
-    /** true=已获准发请求; false=限流等待超限, 调用方应直接放弃本次 */
+    /** true=已获准发请求; false=排队超 30s, 调用方换渠道/模型 */
     private suspend fun imageModelGate(base: String, model: String): Boolean {
         val host = try {
             java.net.URI(base).host ?: base
@@ -2912,9 +2912,9 @@ object PicGenManager {
                 wait = last + IMAGE_MODEL_MIN_INTERVAL_MS - now
                 if (wait <= 0L) {
                     imageModelLastAt[key] = now
-                    return true
                 }
             }
+            if (wait <= 0L) return true
             if (System.currentTimeMillis() >= deadline) return false
             kotlinx.coroutines.delay(wait.coerceAtMost(deadline - System.currentTimeMillis()).coerceAtLeast(1L))
         }
