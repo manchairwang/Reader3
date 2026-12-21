@@ -2357,7 +2357,7 @@ object PicGenManager {
 
     /** message 端点出图(与 probeImageChat 同请求): 成功返回解码字节与"模型@站点"标注 */
     private suspend fun imageViaChat(base: String, token: String, model: String, prompt: String): Pair<ByteArray, String>? {
-        imageModelGate(base, model)
+        if (!imageModelGate(base, model)) return null
         val body = gson.toJson(
             mapOf(
                 "model" to model,
@@ -2416,62 +2416,103 @@ object PicGenManager {
                 families.add("qwen" to { localTxt2Img(base, prompt.take(PROMPT_MAX))?.let { it to "qwen@local" } })
             }
         }
-        //省请求(用户 2026-12-21): 一个文本不再同时打多家渠道烧额度。
-        //顺序试: 上次成功渠道优先; 刚失败(60s内)的渠道降级到队尾; 单渠道单发,
-        //一家失败才轮到下一家。RACE_TIMEOUT_MS 约束整场总时长。
+        //hedge 调度(2026-12-21): 胜者渠道先跑 15s(健康时单请求出图, 最省);
+        //没出图再错峰起其余渠道(每 15s 一个, 并发自然≤2~3, 不再全家同时打),
+        //先成功者赢, 其余立即取消(1.3.11 起请求随协程取消中断, 未完成的不再烧额度)
         if (families.isEmpty()) throw IllegalStateException(
             if (internalReachable) "没有启用任何生图渠道"
             else "无可用渠道: 内网(win/cat)不可达, 请在配置窗口填写 sensenova/agnes/nim 的 key"
         )
         val t0 = System.currentTimeMillis()
         val now0 = System.currentTimeMillis()
-        //粘住胜者优先, 近期失败的降级队尾
+        //粘住胜者优先, 近期失败的降级队尾(指数退避: 连续失败时长 60s→120s→240s, 成功即清零)
         val ordered = families.sortedWith(
             compareByDescending<Pair<String, *>> { it.first == lastWinnerFamily }
-                .thenBy { (familyFailAt[it.first] ?: 0L) > now0 - 60_000L }
+                .thenBy { (now0 - (familyFailAt[it.first] ?: 0L)) < familyBackoffMs(it.first) }
         )
         val errors = ArrayList<String>()
-        var idx = 0
-        for ((tag, fam) in ordered) {
-            val elapsed = System.currentTimeMillis() - t0
-            if (elapsed >= RACE_TIMEOUT_MS) break
-            val remain = RACE_TIMEOUT_MS - elapsed
-            //时间预算: 首家吃满 110s 会把后面渠道挤到 1ms(必败) → 整场全灭,
-            //所有页进失败退避, 就绪率永久 0。每家分 剩余时间/剩余家数 的 2 倍,
-            //至少 15s——快渠道(agnes 10~18s)能赢, 挂的渠道封顶不拖死全场
-            val familiesLeft = ordered.size - idx
-            idx++
-            val budget = (remain / familiesLeft * 2)
-                .coerceIn(15_000L, IMG_TIMEOUT_MS)
+        //单渠道: 直接给满整场预算
+        if (ordered.size == 1) {
+            val (tag, fam) = ordered[0]
             val r = try {
-                withTimeoutOrNull(budget) { fam() }
+                withTimeoutOrNull(RACE_TIMEOUT_MS) { fam() }
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
-                errors.add("$tag: ${e.message ?: e.javaClass.simpleName}")
                 null
             }
-            if (r != null) {
-                lastWinnerFamily = tag
-                familyFailAt.remove(tag)
-                return r
-            }
-            familyFailAt[tag] = System.currentTimeMillis()
-            errors.add("$tag: ${familyLastError[tag] ?: "无响应"}")
+            if (r != null) return r
+            bumpFamilyFail(tag)
             evoLog("生图渠道失败[$tag]: ${familyLastError[tag] ?: "无响应"}")
+            throw IllegalStateException("$tag: ${familyLastError[tag] ?: "超时"}")
         }
+        //阶段1: 胜者渠道先跑 15s
+        val (firstTag, firstFam) = ordered[0]
+        val r1 = try {
+            withTimeoutOrNull(HEDGE_STEP_MS) { firstFam() }
+        } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            errors.add("$firstTag: ${e.message ?: e.javaClass.simpleName}")
+            null
+        }
+        if (r1 != null) {
+            lastWinnerFamily = firstTag
+            clearFamilyFail(firstTag)
+            return r1
+        }
+        bumpFamilyFail(firstTag)
+        errors.add("$firstTag: ${familyLastError[firstTag] ?: "15s内无结果"}")
+        evoLog("生图渠道迟缓[$firstTag]: ${familyLastError[firstTag] ?: "15s内无结果"}, 错峰起其余渠道")
+        //阶段2: 其余渠道错峰竞速, 胜者渠道垫尾重试
+        val rest = ordered.drop(1) + ordered.take(1)
+        val deferreds = rest.mapIndexed { i, (tag, fam) ->
+            genScope.async {
+                if (i > 0) kotlinx.coroutines.delay(HEDGE_STEP_MS * i)
+                fam()?.also {
+                    lastWinnerFamily = tag
+                    clearFamilyFail(tag)
+                }
+            }
+        }
+        val remain = RACE_TIMEOUT_MS - (System.currentTimeMillis() - t0)
+        @Suppress("UNCHECKED_CAST")
+        val result = withTimeoutOrNull(remain.coerceAtLeast(1L)) {
+            raceFirst(deferreds) { it != null }
+        } as? Pair<ByteArray, String>
+        if (result != null) return result
         throw IllegalStateException(
             if (errors.isEmpty()) "生图超时(${RACE_TIMEOUT_MS / 1000}s)"
             else "全渠道失败: ${errors.joinToString("; ").take(120)}"
         )
     }
 
+    //hedge 起跑间隔: 胜者渠道先跑这么久, 没结果再起下一个渠道
+    private const val HEDGE_STEP_MS = 15_000L
+
     //最近一次出图成功的渠道(顺序调度粘住胜者)
     @Volatile
     private var lastWinnerFamily: String? = null
 
-    //渠道最近失败时间(60s 内降级到队尾)与最近一次错误信息(诊断用)
+    //渠道最近失败时间/连败次数与最近一次错误信息(诊断用)
     private val familyFailAt = ConcurrentHashMap<String, Long>()
+    private val familyFailStreak = ConcurrentHashMap<String, Int>()
     private val familyLastError = ConcurrentHashMap<String, String>()
+
+    /** 渠道失败退避: 60s × 2^连败次数, 封顶 4 分钟; 记失败时先调 bumpFamilyFail */
+    private fun familyBackoffMs(tag: String): Long {
+        val streak = familyFailStreak[tag] ?: 0
+        if (streak == 0) return 0L
+        return (60_000L shl (streak - 1).coerceAtMost(2)).coerceAtMost(240_000L)
+    }
+
+    private fun bumpFamilyFail(tag: String) {
+        familyFailAt[tag] = System.currentTimeMillis()
+        familyFailStreak[tag] = (familyFailStreak[tag] ?: 0) + 1
+    }
+
+    private fun clearFamilyFail(tag: String) {
+        familyFailAt.remove(tag)
+        familyFailStreak.remove(tag)
+    }
 
     //轮换计数器：NIM 组合起点
     @Volatile
@@ -2495,7 +2536,10 @@ object PicGenManager {
         if (!routeAvailable(rkey)) return null
         val c = combo("openai", base, token)
         if (!comboOk(c)) return null  //该组合已下线退避,直接不参与本轮竞速
-        imageModelGate(base, model)
+        if (!imageModelGate(base, model)) {
+            familyLastError[familyTagFor(base)] = "$model 限流排队超限"
+            return null
+        }
         val t0 = System.currentTimeMillis()
         return try {
             val body = gson.toJson(
@@ -2657,7 +2701,7 @@ object PicGenManager {
                     "response_format" to "b64_json"
                 )
             )
-            imageModelGate(hostName, model)
+            if (!imageModelGate(hostName, model)) return null
             val data = gate.withPermit {
                 //90s < RACE_TIMEOUT 115s: omni 卡死时给同场竞速其它族留 25s 余量
                 //(1.2.85 起 omni 内部有 schnell 8s 延迟兜底, 单任务超时必须小于整场竞速)
@@ -2842,19 +2886,24 @@ object PicGenManager {
         }
     }
 
-    // 同一模型(host+model)生图限流: 竞速/预取多路并发时, 短时间对同一模型发太多请求会被上游限流
-    // 导致整批无响应且白烧额度; 每模型两次请求至少间隔 6s(≤10次/分), 超出的排队等待(协程取消即退出)
+    // 同一模型(host+model)生图限流: 短时间对同一模型发太多请求会被上游限流,
+    // 导致整批无响应且白烧额度。同模型两次请求至少间隔 6s;
+    // 但要给"限时取消"让路: 等待超过 10s 直接放弃(返回 false, 调用方换渠道/模型),
+    // 避免阶段2错峰起跑后全员卡在闸门口, 整场超时
     private const val IMAGE_MODEL_MIN_INTERVAL_MS = 6_000L
+    private const val IMAGE_MODEL_GATE_MAX_WAIT_MS = 10_000L
     private val imageModelLastAt = ConcurrentHashMap<String, Long>()
     private val imageModelGateLock = Any()
 
-    private suspend fun imageModelGate(base: String, model: String) {
+    /** true=已获准发请求; false=限流等待超限, 调用方应直接放弃本次 */
+    private suspend fun imageModelGate(base: String, model: String): Boolean {
         val host = try {
             java.net.URI(base).host ?: base
         } catch (e: Exception) {
             base
         }
         val key = "$host|$model"
+        val deadline = System.currentTimeMillis() + IMAGE_MODEL_GATE_MAX_WAIT_MS
         while (true) {
             var wait: Long
             synchronized(imageModelGateLock) {
@@ -2863,10 +2912,11 @@ object PicGenManager {
                 wait = last + IMAGE_MODEL_MIN_INTERVAL_MS - now
                 if (wait <= 0L) {
                     imageModelLastAt[key] = now
+                    return true
                 }
             }
-            if (wait <= 0L) return
-            kotlinx.coroutines.delay(wait)
+            if (System.currentTimeMillis() >= deadline) return false
+            kotlinx.coroutines.delay(wait.coerceAtMost(deadline - System.currentTimeMillis()).coerceAtLeast(1L))
         }
     }
 
