@@ -1057,10 +1057,12 @@ object PicGenManager {
      * 稀疏生成步长: 平均单页阅读耗时 / 平均单张生图耗时, 向上取整, 封顶 10。
      * 例: 10s/页 阅读, 70s/张 生图 → 每 7 页生成 1 张, 让阅读推进 7 页时正好有 1 张就绪。
      * 无耗时数据或生图足够快(≤阅读)时为 1(每页都生成)。
+     * 2026-12-21: 生图耗时改用成功样本中位数(慢失败样本会把 G 抬到 58s → stride 被算成 7,
+     * 实际成功只要 14~24s, 生成密度被压掉 3 倍, 就绪率上不去)
      */
     fun sparseStride(): Int {
         val readMs = avgReadMs()
-        val genMs = avgGenTimeMs()
+        val genMs = successGenTimeMs().takeIf { it > 0 } ?: avgGenTimeMs()
         if (readMs <= 0 || genMs <= 0) return 1
         if (genMs <= readMs) return 1
         return ((genMs + readMs - 1) / readMs).toInt().coerceIn(1, 10)
@@ -1104,7 +1106,7 @@ object PicGenManager {
     private fun diagnose(): List<Diagnosis> {
         val out = ArrayList<Diagnosis>()
         val rate = avgReadyRate()
-        val g = avgGenTimeMs()
+        val g = successGenTimeMs().takeIf { it > 0 } ?: avgGenTimeMs()
         //1. 慢性死亡渠道: omni host 模型平均耗时 >90s 仍参与(只诊断 omni——云端用户key渠道是兜底不许禁)
         for (up in listOf("win", "cat")) {
             val entry = modelTimes.entries.firstOrNull { it.key.startsWith("$up|") }
@@ -1411,16 +1413,35 @@ object PicGenManager {
         val rates = synchronized(readyScores) { readyScores.toList() }
         if (rates.size < 5) return
         val now = System.currentTimeMillis()
-        if (starveBoost == 0 && rates.takeLast(5).all { it <= 0f } && now - lastStarveAt > 60_000L) {
-            starveBoost = 4
-            lastStarveAt = now
-            applyKnobs(MAX_CONCURRENT, knobHorizonPad, 1, knobBackoffSec)
-            evoLog(
-                "自修复: 连续5页就绪0% → 视界+4页(${prefetchHorizon()}页)/并发$knobMaxConcurrent/填充开; " +
-                    "队列[${queueStats()}] G=${avgGenTimeMs() / 1000}s R=${avgReadMs() / 1000}s"
-            )
-            genScope.launch { prefetchPass() }
-        } else if (starveBoost > 0 && rates.takeLast(4).count { it >= 50f } >= 2) {
+        //分级介入(2026-12-21): 连续5页0%仍用大加成; 近5页均值<50%用小加成——
+        //原来只在全 0 时介入, 46% 的低就绪率完全无人管(用户实测"不好用了")
+        val last5 = rates.takeLast(5)
+        val avg5 = last5.sum() / last5.size
+        if (starveBoost == 0 && now - lastStarveAt > 60_000L) {
+            if (last5.all { it <= 0f }) {
+                starveBoost = 4
+                lastStarveAt = now
+                applyKnobs(MAX_CONCURRENT, knobHorizonPad, 1, knobBackoffSec)
+                evoLog(
+                    "自修复: 连续5页就绪0% → 视界+4页(${prefetchHorizon()}页)/并发$knobMaxConcurrent/填充开; " +
+                        "队列[${queueStats()}] G=${avgGenTimeMs() / 1000}s R=${avgReadMs() / 1000}s"
+                )
+                genScope.launch { prefetchPass() }
+                return
+            }
+            if (avg5 < 50f && last5.all { it < 100f }) {
+                //低就绪小加成: 只扩视界 2 页, 不动并发(避免过度反应)
+                starveBoost = 2
+                lastStarveAt = now
+                evoLog(
+                    "自修复(轻度): 近5页均值${avg5}% <50% → 视界+2页(${prefetchHorizon()}页); " +
+                        "队列[${queueStats()}] G=${avgGenTimeMs() / 1000}s R=${avgReadMs() / 1000}s"
+                )
+                genScope.launch { prefetchPass() }
+                return
+            }
+        }
+        if (starveBoost > 0 && rates.takeLast(4).count { it >= 50f } >= 2) {
             starveBoost = 0
             evoLog("自修复恢复: 就绪率回升${avgReadyRate()}%, 视界回落${prefetchHorizon()}页")
         }
@@ -1558,7 +1579,8 @@ object PicGenManager {
         val pages = lastPages
         if (pages.isEmpty()) return
         val R = avgReadMs().takeIf { it > 0 } ?: DEFAULT_READ_MS
-        val G = avgGenTimeMs().takeIf { it > 0 } ?: DEFAULT_GEN_MS
+        //G 优先成功样本中位数(失败样本会把 G 抬到 58s+, 截止窗收缩到 8 页外全不排)
+        val G = successGenTimeMs().takeIf { it > 0 } ?: avgGenTimeMs().takeIf { it > 0 } ?: DEFAULT_GEN_MS
         val now = System.currentTimeMillis()
         var scheduled = 0
         var skipped = 0
@@ -1567,11 +1589,12 @@ object PicGenManager {
         curPageSince = if (curPageSince <= 0L) now else curPageSince
 
         //排序辅助: 页距离 i(0=当前页), 截止判据
-        //排队等待按在途任务数估(原 active>=上限才算排队——5槽跑1个也按无排队, ETA严重低估);
-        //G 用成功样本均值优先(慢失败样本会把均值抬到 45s+, 截止窗收缩到 8 页外, 快速阅读时全不排)
+        //2026-12-21 重写: ① g 用成功样本中位数(同 sparseStride 原因, 慢失败样本污染 G);
+        //② 队列等待不再按 active×g/2 全额估——并发下在途任务是同时跑的, 每个按
+        //  g/4 估剩余等待即可; 原来 4 在途×58s/2=174s 把几乎所有远页判成"来不及"标 miss
         fun deadlineOk(dist: Int, active: Int): Boolean {
             val g = successGenTimeMs().takeIf { it > 0 } ?: G
-            val queueWait = active.coerceAtLeast(0) * g / 2   //每在途任务按半张图估排队
+            val queueWait = active.coerceAtLeast(0) * g / 4
             val readyIn = queueWait + g
             return readyIn <= dist * R
         }
