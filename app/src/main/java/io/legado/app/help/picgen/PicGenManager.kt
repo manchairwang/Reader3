@@ -2087,6 +2087,10 @@ object PicGenManager {
                         } else {
                             onStatus?.invoke(cacheKey, "失败（点击复制）: ${msg.take(40)}")
                         }
+                        //失败页立即标 predictedMiss: 显示层会优先上本段共享通用图,
+                        //而不是只显示错误——退避期后重排成功了再换真图(原逻辑失败页
+                        //永远拿不到通用图, 用户看到的是一片错误)
+                        predictedMiss[cacheKey] = true
                     }
                 }
             } finally {
