@@ -789,7 +789,7 @@ object PicGenManager {
             val ids = ArrayList<String>()
             val imageIds = ArrayList<String>()
             arr.forEach { it ->
-                val o = it.asJsonObject ?: return@forEach
+                val o = runCatching { it.asJsonObject }.getOrNull() ?: return@forEach
                 val id = o.get("id")?.takeIf { s -> !s.isJsonNull }?.asString ?: return@forEach
                 //列表自带 output_modalities 含 image → 该模型是生图模型(商汤 u 系列名字里没
                 //image 字样, 只靠名字正则会漏); 名字含 image 等关键字的也照记
@@ -1239,7 +1239,7 @@ object PicGenManager {
                         //执行改进库措施
                         val results = ArrayList<String>()
                         obj.getAsJsonArray("measures")?.forEach { el ->
-                            val m = el.asJsonObject
+                            val m = runCatching { el.asJsonObject }.getOrNull() ?: return@forEach
                             val id = m.get("id")?.asString ?: return@forEach
                             val arg = m.get("arg")?.asInt ?: 0
                             results.add(executeMeasure(id, arg))
@@ -2293,8 +2293,11 @@ object PicGenManager {
                 postJsonRequest("$base/v1/chat/completions", body, token)
             } ?: throw IllegalStateException("chat 超时")
             val obj = parseJson(data) ?: throw IllegalStateException("chat 响应解析失败")
+            //content 可能是数组(多模态格式)或数字, asString 直接抛异常;
+            //runCatching 兜住按无输出处理(交由 fallback)
             val text = obj.getAsJsonArray("choices")?.get(0)?.asJsonObject
-                ?.getAsJsonObject("message")?.get("content")?.asString ?: ""
+                ?.getAsJsonObject("message")?.get("content")
+                ?.let { runCatching { it.takeIf { c -> !c.isJsonNull }?.asString }.getOrNull() } ?: ""
             recordSuccess(rkey)
             comboSuccess(c)
             return PromptBuilder.extractTags(text)
@@ -2333,12 +2336,14 @@ object PicGenManager {
                 return "无choices(${data.take(60)})"
             }
             val message = choices[0]?.asJsonObject?.getAsJsonObject("message")
-            val text = message?.get("content")?.takeIf { !it.isJsonNull }?.asString
+            //content/reasoning 可能是数组等多模态格式, asString 会抛异常——runCatching 兜住
+            fun str(e: com.google.gson.JsonElement?): String? =
+                e?.takeIf { !it.isJsonNull }?.let { runCatching { it.asString }.getOrNull() }
+            val text = str(message?.get("content"))
             //DeepSeek 等推理型模型把内容放在 reasoning_content，HTTP 200 即视为服务可用
             //商汤 sensenova 用 reasoning 字段(不是 reasoning_content), 同样算有输出
             if (text.isNullOrEmpty()) {
-                val reasoning = (message?.get("reasoning_content") ?: message?.get("reasoning"))
-                    ?.takeIf { !it.isJsonNull }?.asString
+                val reasoning = str(message?.get("reasoning_content")) ?: str(message?.get("reasoning"))
                 if (!reasoning.isNullOrEmpty()) {
                     "✓ ${System.currentTimeMillis() - t0}ms(推理模型)"
                 } else {
@@ -3043,14 +3048,19 @@ object PicGenManager {
     /** 解析生图响应：b64_json / url / NIM artifacts 三格式 */
     private suspend fun parseImageResponse(data: String): Pair<ByteArray, Unit>? {
         val obj = parseJson(data) ?: return null
+        //防 CCE(手机实测 "失败: ClassCastException"): data 数组元素可能是字符串等
+        //非对象(错误响应体/代理干扰), arr[0].asJsonObject 直接抛 ClassCastException
+        //一路冒泡到 genFor 显示失败。统一 runCatching, 失败按"响应无图"处理
         val arr = obj.getAsJsonArray("data")
         if (arr != null && arr.size() > 0) {
-            val item = arr[0].asJsonObject
-            val b64 = item.get("b64_json")?.takeIf { !it.isJsonNull }?.asString
+            val item = runCatching { arr[0].asJsonObject }.getOrNull()
+            val b64 = item?.get("b64_json")?.takeIf { !it.isJsonNull }
+                ?.let { runCatching { it.asString }.getOrNull() }
             if (!b64.isNullOrEmpty()) {
                 return decodeB64(b64) to Unit
             }
-            val url = item.get("url")?.takeIf { !it.isJsonNull }?.asString
+            val url = item?.get("url")?.takeIf { !it.isJsonNull }
+                ?.let { runCatching { it.asString }.getOrNull() }
             if (!url.isNullOrEmpty()) {
                 return fetchBytes(url) to Unit
             }
@@ -3058,7 +3068,9 @@ object PicGenManager {
         //NIM 原生格式：{"artifacts":[{"base64":"…"}]}
         val arts = obj.getAsJsonArray("artifacts")
         if (arts != null && arts.size() > 0) {
-            val b64 = arts[0].asJsonObject?.get("base64")?.takeIf { !it.isJsonNull }?.asString
+            val b64 = runCatching { arts[0].asJsonObject }.getOrNull()
+                ?.get("base64")?.takeIf { !it.isJsonNull }
+                ?.let { runCatching { it.asString }.getOrNull() }
             if (!b64.isNullOrEmpty()) return decodeB64(b64) to Unit
         }
         return null
