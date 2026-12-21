@@ -2468,7 +2468,7 @@ object PicGenManager {
             evoLog("生图渠道失败[$tag]: ${familyLastError[tag] ?: "无响应"}")
             throw IllegalStateException("$tag: ${familyLastError[tag] ?: "超时"}")
         }
-        //阶段1: 胜者渠道先跑 15s
+        //阶段1: 胜者渠道先跑 12s
         val (firstTag, firstFam) = ordered[0]
         val r1 = try {
             withTimeoutOrNull(HEDGE_STEP_MS) { firstFam() }
@@ -2482,14 +2482,16 @@ object PicGenManager {
             clearFamilyFail(firstTag)
             return r1
         }
-        bumpFamilyFail(firstTag)
-        errors.add("$firstTag: ${familyLastError[firstTag] ?: "15s内无结果"}")
-        evoLog("生图渠道迟缓[$firstTag]: ${familyLastError[firstTag] ?: "15s内无结果"}, 错峰起其余渠道")
-        //阶段2: 其余渠道错峰竞速, 胜者渠道垫尾重试
+        //只超时不算渠道失败(慢≠坏), 不 bump 连败——原来 15s 无结果就记失败,
+        //下次排序降级, 慢而稳的渠道被踢出胜者位形成恶性循环(手机实测就绪率0)
+        errors.add("$firstTag: ${familyLastError[firstTag] ?: "12s内无结果"}")
+        evoLog("生图渠道迟缓[$firstTag]: ${familyLastError[firstTag] ?: "12s内无结果"}, 错峰起其余渠道")
+        //阶段2: 其余渠道错峰竞速(错峰间隔 6s, 不是 15s——手机上第 3 渠道等到 45s
+        //才起跑根本赶不上 8s/页的翻页), 胜者渠道也立即重跑(阶段1只超时未失败)
         val rest = ordered.drop(1) + ordered.take(1)
         val deferreds = rest.mapIndexed { i, (tag, fam) ->
             genScope.async {
-                if (i > 0) kotlinx.coroutines.delay(HEDGE_STEP_MS * i)
+                if (i > 0) kotlinx.coroutines.delay((HEDGE_STEP_MS * 2 / 5) * i)
                 fam()?.also {
                     lastWinnerFamily = tag
                     clearFamilyFail(tag)
@@ -2509,7 +2511,7 @@ object PicGenManager {
     }
 
     //hedge 起跑间隔: 胜者渠道先跑这么久, 没结果再起下一个渠道
-    private const val HEDGE_STEP_MS = 15_000L
+    private const val HEDGE_STEP_MS = 12_000L
 
     //最近一次出图成功的渠道(顺序调度粘住胜者)
     @Volatile
