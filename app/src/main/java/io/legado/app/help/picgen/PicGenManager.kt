@@ -2055,7 +2055,8 @@ object PicGenManager {
                         //只有业务型失败(HTTP 4xx/黑图等)才标"失败"——避免打开书满屏 exception 观感
                         val msg = e.message ?: "未知错误"
                         val transient = msg.contains("冷却中") || msg.contains("没有启用") ||
-                            msg.contains("无可用渠道") || msg.contains("需先配置") || msg.contains("生图超时")
+                            msg.contains("无可用渠道") || msg.contains("需先配置") ||
+                            msg.contains("生图超时") || msg.contains("全渠道失败")
                         if (transient) {
                             onStatus?.invoke(cacheKey, "渠道暂忙，稍后自动重试…")
                         } else {
@@ -2430,11 +2431,20 @@ object PicGenManager {
                 .thenBy { (familyFailAt[it.first] ?: 0L) > now0 - 60_000L }
         )
         val errors = ArrayList<String>()
+        var idx = 0
         for ((tag, fam) in ordered) {
-            if (System.currentTimeMillis() - t0 >= RACE_TIMEOUT_MS) break
-            val remain = RACE_TIMEOUT_MS - (System.currentTimeMillis() - t0)
+            val elapsed = System.currentTimeMillis() - t0
+            if (elapsed >= RACE_TIMEOUT_MS) break
+            val remain = RACE_TIMEOUT_MS - elapsed
+            //时间预算: 首家吃满 110s 会把后面渠道挤到 1ms(必败) → 整场全灭,
+            //所有页进失败退避, 就绪率永久 0。每家分 剩余时间/剩余家数 的 2 倍,
+            //至少 15s——快渠道(agnes 10~18s)能赢, 挂的渠道封顶不拖死全场
+            val familiesLeft = ordered.size - idx
+            idx++
+            val budget = (remain / familiesLeft * 2)
+                .coerceIn(15_000L, IMG_TIMEOUT_MS)
             val r = try {
-                withTimeoutOrNull(remain.coerceAtLeast(1L)) { fam() }
+                withTimeoutOrNull(budget) { fam() }
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
                 errors.add("$tag: ${e.message ?: e.javaClass.simpleName}")
