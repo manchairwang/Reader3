@@ -2343,6 +2343,7 @@ object PicGenManager {
 
     /** message 端点出图(与 probeImageChat 同请求): 成功返回解码字节与"模型@站点"标注 */
     private suspend fun imageViaChat(base: String, token: String, model: String, prompt: String): Pair<ByteArray, String>? {
+        imageModelGate(base, model)
         val body = gson.toJson(
             mapOf(
                 "model" to model,
@@ -2454,6 +2455,7 @@ object PicGenManager {
         if (!routeAvailable(rkey)) return null
         val c = combo("openai", base, token)
         if (!comboOk(c)) return null  //该组合已下线退避,直接不参与本轮竞速
+        imageModelGate(base, model)
         val t0 = System.currentTimeMillis()
         return try {
             val body = gson.toJson(
@@ -2637,6 +2639,7 @@ object PicGenManager {
                     "response_format" to "b64_json"
                 )
             )
+            imageModelGate(hostName, model)
             val data = gate.withPermit {
                 //90s < RACE_TIMEOUT 115s: omni 卡死时给同场竞速其它族留 25s 余量
                 //(1.2.85 起 omni 内部有 schnell 8s 延迟兜底, 单任务超时必须小于整场竞速)
@@ -2820,6 +2823,34 @@ object PicGenManager {
         }
     }
 
+    // 同一模型(host+model)生图限流: 竞速/预取多路并发时, 短时间对同一模型发太多请求会被上游限流
+    // 导致整批无响应且白烧额度; 每模型两次请求至少间隔 6s(≤10次/分), 超出的排队等待(协程取消即退出)
+    private const val IMAGE_MODEL_MIN_INTERVAL_MS = 6_000L
+    private val imageModelLastAt = ConcurrentHashMap<String, Long>()
+    private val imageModelGateLock = Any()
+
+    private suspend fun imageModelGate(base: String, model: String) {
+        val host = try {
+            java.net.URI(base).host ?: base
+        } catch (e: Exception) {
+            base
+        }
+        val key = "$host|$model"
+        while (true) {
+            var wait: Long
+            synchronized(imageModelGateLock) {
+                val now = System.currentTimeMillis()
+                val last = imageModelLastAt[key] ?: 0L
+                wait = last + IMAGE_MODEL_MIN_INTERVAL_MS - now
+                if (wait <= 0L) {
+                    imageModelLastAt[key] = now
+                }
+            }
+            if (wait <= 0L) return
+            kotlinx.coroutines.delay(wait)
+        }
+    }
+
     /**
      * 自动生图协程(带 GenWorkMarker)的 HTTP 调用统一入口:
      * - 登记到 genCalls, 关窗 shutdownAll() 时 call.cancel() 立即打断阻塞中的请求
@@ -2834,14 +2865,22 @@ object PicGenManager {
         }
         val call = client.newCall(request)
         genCalls.add(call)
+        //协程被取消(竞速落败/翻页/关窗)时立即取消 HTTP 请求, 不能在后台跑完白烧生图额度
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion {
+            if (it != null) call.cancel()
+        }
         try {
             return call.execute()
         } catch (e: java.io.IOException) {
-            if (!PicGenConfig.windowShow || !currentCoroutineContext().isActive) {
+            if (!PicGenConfig.windowShow) {
                 throw kotlinx.coroutines.CancellationException("图片窗口已关闭", e)
+            }
+            if (!currentCoroutineContext().isActive) {
+                throw kotlinx.coroutines.CancellationException("请求已取消", e)
             }
             throw e
         } finally {
+            cancelHandle?.dispose()
             genCalls.remove(call)
         }
     }
