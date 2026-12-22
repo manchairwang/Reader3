@@ -2614,6 +2614,14 @@ object PicGenManager {
                 familyLastError[familyTagFor(base)] = "$model 响应无图(${data.take(60)})"
                 return null
             }
+            //黑图按渠道失败处理(不冒泡): 该模型返回全黑说明上游抽风, 记失败+错误,
+            //hedge 调度轮换下一渠道重试——原来黑图直接抛异常杀掉整个任务,
+            //整页失败进退避(用户实测"有时失败: 生图返回全黑图")
+            if (isBlackImage(item.first)) {
+                recordFailure(rkey)
+                familyLastError[familyTagFor(base)] = "$model 返回全黑图"
+                return null
+            }
             recordSuccess(rkey)
             comboSuccess(c)
             recordComboTime(base, token, System.currentTimeMillis() - t0)
@@ -2760,6 +2768,12 @@ object PicGenManager {
             } ?: throw IllegalStateException("超时")
             val item = parseImageResponse(data)
                 ?: throw IllegalStateException("响应无 b64_json 也无 url")
+            //黑图按失败返回 null(同 imageOpenai): 渠道层消化, 不冒泡杀整场
+            if (isBlackImage(item.first)) {
+                recordFailure(rkey)
+                familyLastError["omni"] = "$hostName:$model 返回全黑图"
+                return null
+            }
             recordSuccess(rkey)
             omniHostFailStreak.remove(hostName)
             omniLastSuccessAt = System.currentTimeMillis()
