@@ -2090,9 +2090,12 @@ object PicGenManager {
                         if (transient) {
                             onStatus?.invoke(cacheKey, "渠道暂忙，稍后自动重试…")
                         } else {
+                            //版本号+栈帧进文案: 用户截图 OCR 可直接确认手机上跑的是哪个版本、
+                            //异常抛在哪一行(旧版本文案无 @帧——那次排查浪费了一整轮)
                             onStatus?.invoke(
                                 cacheKey,
-                                "失败（点击复制）: ${msg.take(80)}" + if (frame.isNotEmpty()) " @$frame" else ""
+                                "失败（点击复制）v${io.legado.app.BuildConfig.VERSION_NAME}: ${msg.take(80)}" +
+                                    if (frame.isNotEmpty()) " @$frame" else ""
                             )
                         }
                         //失败页立即标 predictedMiss: 显示层会优先上本段共享通用图,
