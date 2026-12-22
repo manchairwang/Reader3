@@ -790,14 +790,14 @@ object PicGenManager {
             val imageIds = ArrayList<String>()
             arr.forEach { it ->
                 val o = runCatching { it.asJsonObject }.getOrNull() ?: return@forEach
-                val id = o.get("id")?.takeIf { s -> !s.isJsonNull }?.asString ?: return@forEach
+                val id = o.get("id")?.takeIf { s -> !s.isJsonNull }?.let { runCatching { it.asString }.getOrNull() } ?: return@forEach
                 //列表自带 output_modalities 含 image → 该模型是生图模型(商汤 u 系列名字里没
                 //image 字样, 只靠名字正则会漏); 名字含 image 等关键字的也照记
                 val mods = o.safeArr("output_modalities")
-                    ?.mapNotNull { m -> m.takeIf { !it.isJsonNull }?.asString }
+                    ?.mapNotNull { m -> m.takeIf { !it.isJsonNull }?.let { runCatching { it.asString }.getOrNull() } }
                     ?: emptyList()
-                val caps = o.get("capabilities")?.asJsonArray
-                    ?.mapNotNull { c -> c.takeIf { !it.isJsonNull }?.asString }
+                val caps = o.safeArr("capabilities")
+                    ?.mapNotNull { c -> c.takeIf { !it.isJsonNull }?.let { runCatching { it.asString }.getOrNull() } }
                     ?: emptyList()
                 if (mods.any { it.equals("image", true) } || caps.any { it.equals("image", true) }) {
                     imageIds.add(id)
@@ -1230,18 +1230,18 @@ object PicGenManager {
                 if (jsonStr != null) {
                     val obj = parseJson(jsonStr)
                     if (obj != null) {
-                        val mc = obj.get("maxConcurrent")?.asInt ?: knobMaxConcurrent
-                        val hp = obj.get("horizonPad")?.asInt ?: knobHorizonPad
-                        val fl = obj.get("fill")?.asInt ?: knobFill
-                        val bs = obj.get("backoffSec")?.asInt ?: knobBackoffSec
+                        val mc = runCatching { obj.get("maxConcurrent")?.asInt }.getOrNull() ?: knobMaxConcurrent
+                        val hp = runCatching { obj.get("horizonPad")?.asInt }.getOrNull() ?: knobHorizonPad
+                        val fl = runCatching { obj.get("fill")?.asInt }.getOrNull() ?: knobFill
+                        val bs = runCatching { obj.get("backoffSec")?.asInt }.getOrNull() ?: knobBackoffSec
                         lastKnobs = snapshotKnobs()
                         applyKnobs(mc, hp, fl, bs)
                         //执行改进库措施
                         val results = ArrayList<String>()
                         obj.safeArr("measures")?.forEach { el ->
                             val m = runCatching { el.asJsonObject }.getOrNull() ?: return@forEach
-                            val id = m.get("id")?.asString ?: return@forEach
-                            val arg = m.get("arg")?.asInt ?: 0
+                            val id = runCatching { m.get("id")?.asString }.getOrNull() ?: return@forEach
+                            val arg = runCatching { m.get("arg")?.asInt }.getOrNull() ?: 0
                             results.add(executeMeasure(id, arg))
                         }
                         applied = true
@@ -1829,19 +1829,19 @@ object PicGenManager {
             if (!statsFile.exists()) return
             val obj = parseJson(statsFile.readText()) ?: return
             obj.safeObj("models")?.entrySet()?.forEach { (k, v) ->
-                val arr = v.asJsonArray ?: return@forEach
+                val arr = runCatching { v.asJsonArray }.getOrNull() ?: return@forEach
                 val q = modelTimes.getOrPut(k) { ArrayDeque(5) }
                 synchronized(q) {
-                    arr.forEach { e -> if (!e.isJsonNull) q.addLast(e.asLong) }
+                    arr.forEach { e -> if (!e.isJsonNull) runCatching { q.addLast(e.asLong) } }
                     while (q.size > 5) q.removeFirst()
                 }
                 //恢复的样本标记为过期: 持久化的死样本(实测 532s×5)不得在新会话触发保护禁用,
                 //让渠道先试探, 新样本自然刷新(修复 qwen 重启后仍被历史永久禁用的死锁)
                 modelSampleAt[k] = 0L
             }
-            obj.safeArr("reads")?.forEach { e -> if (!e.isJsonNull) recordPageRead(e.asLong) }
+            obj.safeArr("reads")?.forEach { e -> if (!e.isJsonNull) runCatching { recordPageRead(e.asLong) } }
             //自改进跨重启: 上一轮进化好的旋钮直接恢复, 否则每次启动都从默认值重新震荡
-            obj.get("knobs")?.asString?.split(",")?.mapNotNull { it.toIntOrNull() }
+            runCatching { obj.get("knobs")?.asString }.getOrNull()?.split(",")?.mapNotNull { it.toIntOrNull() }
                 ?.takeIf { it.size == 4 }
                 ?.let { applyKnobs(it[0], it[1], it[2], it[3]) }
             LogUtils.d(TAG, "统计恢复: 模型${modelTimes.size}组(阅读${readTimes.size}样本, 全部标记过期待试探) 旋钮[${knobs()}]")
@@ -2081,9 +2081,14 @@ object PicGenManager {
                         //未知错误兜底: message 为 null 的异常(如 NPE)带上异常类名,
                         //手机排障不再两眼一抹黑
                         val msg = e.message ?: "${e.javaClass.simpleName}(无错误信息)"
-                        //栈顶业务帧进文案: 手机端报 ClassCastException 时一轮就定位到抛出行
-                        val frame = e.stackTrace.firstOrNull { it.className.startsWith("io.legado") }
-                            ?.let { "${it.className.substringAfterLast('.')}.${it.methodName}:${it.lineNumber}" } ?: ""
+                        //栈顶帧进文案: 不做包名过滤(release R8 混淆后类名是 a.b.c,
+                        //io.legado 过滤会永远匹配不到, 帧变空串——1.3.25 用户截图
+                        //因此看不到定位信息)。取栈顶 3 帧, 完整堆栈进进化日志
+                        val frames = e.stackTrace.take(3)
+                            .joinToString(" <- ") {
+                                "${it.className.substringAfterLast('.')}.${it.methodName}:${it.lineNumber}"
+                            }
+                        evoLog("生图失败堆栈: ${e.message ?: e.javaClass.name}\n${e.stackTrace.take(8).joinToString("\n")}")
                         val transient = msg.contains("冷却中") || msg.contains("没有启用") ||
                             msg.contains("无可用渠道") || msg.contains("需先配置") ||
                             msg.contains("生图超时") || msg.contains("全渠道失败")
@@ -2095,7 +2100,7 @@ object PicGenManager {
                             onStatus?.invoke(
                                 cacheKey,
                                 "失败（点击复制）v${io.legado.app.BuildConfig.VERSION_NAME}: ${msg.take(80)}" +
-                                    if (frame.isNotEmpty()) " @$frame" else ""
+                                    if (frames.isNotEmpty()) " @$frames" else ""
                             )
                         }
                         //失败页立即标 predictedMiss: 显示层会优先上本段共享通用图,
