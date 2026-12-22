@@ -2036,7 +2036,9 @@ object PicGenManager {
                 val (bytes, source) = generateImage(prompt)
                 if (windowAspectTag() != jobAspect) return@launch
                 if (isBlackImage(bytes)) {
-                    throw IllegalStateException("生图返回全黑图")
+                    //最终防线(渠道层已拦, 走到这说明所有渠道都黑): 不显示"失败",
+                    //按暂态处理走共享图+退避重试, 不给用户添堵
+                    throw IllegalStateException("生图超时(${RACE_TIMEOUT_MS / 1000}s)")
                 }
                 //记录本次生图耗时（滑动窗口，供动态分辨率决策+截止判据）
                 recordSuccess(System.currentTimeMillis() - t0, source)
@@ -2413,11 +2415,18 @@ object PicGenManager {
         val obj = parseJson(data) ?: return null
         val s = data
         val b64 = Regex("\"b64_json\"\\s*:\\s*\"([A-Za-z0-9+/=]{64,})\"").find(s)?.groupValues?.get(1)
-        if (b64 != null) return decodeB64(b64) to "$model(message)"
+        if (b64 != null) {
+            val bytes = decodeB64(b64)
+            if (isBlackImage(bytes)) return null  //黑图按本渠道无图处理, 不冒泡
+            return bytes to "$model(message)"
+        }
         val url = Regex("https?://[^\"\\s]+\\.(?:png|jpg|jpeg|webp)[^\"\\s]*").find(s)?.value
         if (url != null) {
             val bytes = try { fetchBytes(url) } catch (e: Exception) { null }
-            if (bytes != null && bytes.isNotEmpty()) return bytes to "$model(message)"
+            if (bytes != null && bytes.isNotEmpty()) {
+                if (isBlackImage(bytes)) return null
+                return bytes to "$model(message)"
+            }
         }
         val dataUrl = Regex("data:image/[^;]+;base64,([A-Za-z0-9+/=]{64,})").find(s)?.groupValues?.get(1)
         if (dataUrl != null) return decodeB64(dataUrl) to "$model(message)"
@@ -2850,12 +2859,13 @@ object PicGenManager {
                 }
             }
             val item = if (data != null) parseImageResponse(data) else null
-            if (item != null) {
+            if (item != null && !isBlackImage(item.first)) {
                 recordSuccess(rkey)
                 comboSuccess(c)
                 recordModelTime("local", "qwen-sdcpp", System.currentTimeMillis() - t0)
                 return item.first
             }
+            if (item != null) recordFailure(rkey)  //黑图按渠道失败, 不冒泡
             //sdapi/v1/txt2img 兜底
             val body2 = gson.toJson(
                 mapOf(
@@ -2884,7 +2894,11 @@ object PicGenManager {
             if (b64 != null) {
                 recordSuccess(rkey)
                 comboSuccess(c)
-                decodeB64(b64)
+                val bytes = decodeB64(b64)
+                if (isBlackImage(bytes)) {
+                    recordFailure(rkey)  //黑图按渠道失败, 不冒泡
+                    null
+                } else bytes
             } else null
         } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException) throw e
