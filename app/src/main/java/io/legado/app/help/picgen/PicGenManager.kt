@@ -2144,8 +2144,8 @@ object PicGenManager {
         }
         PicStyleConfig.promptFor(ReadBook.book)?.let { parts.add(it) }
         var prompt = mergeKeywords(parts)
-        //当前阅读窗口全文：作为独立输入附加（保留原文，不参与关键词去重）
-        if (PicGenConfig.promptIncludeFullText && pageText.isNotBlank()) {
+        //中文原文随行: 英文 tag 之外保留一份中文(原文)一起发往文生图, 不参与关键词去重
+        if (pageText.isNotBlank()) {
             prompt = "$prompt\n${pageText.trim()}"
         }
         //单图约束：禁多格拼图/组图，只出一张完整图（对全渠道统一追加）
