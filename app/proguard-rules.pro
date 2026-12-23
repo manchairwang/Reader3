@@ -146,3 +146,10 @@ cn.hutool.core.util.**{*;}
 # R8 合成类 JsonToken$EnumUnboxingLocalUtility.m(Iterator), 拆箱后的"不可达"分支
 # 直接抛 new ClassCastException()。keep 掉枚举本体即禁用拆箱
 -keep enum com.google.gson.stream.JsonToken { *; }
+
+# PicStyleConfig 不许 R8 内联/优化掉
+# 1.3.29/1.3.30 手机实测: R8 把 loadStyles() + 风格查找循环优化成
+# "列表为空就 throw ClassCastException"(栈: PicGenManager.access$buildPrompt →
+# 合成 CCE(Iterator)), 非空时直接把查找循环体删了, 风格提示词永远加不上
+-keep class io.legado.app.help.picgen.PicStyleConfig { *; }
+-keep class io.legado.app.help.picgen.PicStyleConfig$Style { *; }

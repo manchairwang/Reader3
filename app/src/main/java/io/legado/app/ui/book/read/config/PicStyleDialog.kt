@@ -67,8 +67,7 @@ class PicStyleDialog : BaseDialogFragment(R.layout.dialog_pic_style) {
         if (idx <= 0) {
             tvCurrent.text = getString(R.string.pic_style_none)
         } else {
-            val name = PicStyleConfig.loadStyles().firstOrNull { it.index == idx }?.name
-                ?: idx.toString()
+            val name = PicStyleConfig.styleAt(idx)?.name ?: idx.toString()
             tvCurrent.text = getString(R.string.pic_style_current, name)
         }
     }

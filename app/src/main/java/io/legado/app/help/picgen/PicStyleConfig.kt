@@ -36,9 +36,24 @@ object PicStyleConfig {
         return list
     }
 
+    /** 按 index 取风格（0/非法返回 null）。
+     * 不用 firstOrNull/for-in（编译成 Iterator 循环）: 1.3.29 手机实测 R8 把该形状的循环
+     * 优化成"迭代器还有元素就直接抛 ClassCastException"（栈 PicGenManager.access$buildPrompt
+     * → aj.c0.v(Iterator) 合成抛 CCE 无 message），退化成下标 while 循环避开 Iterator */
+    fun styleAt(index: Int): Style? {
+        val all = loadStyles()
+        var i = 0
+        while (i < all.size) {
+            val s = all[i]
+            if (s.index == index) return s
+            i++
+        }
+        return null
+    }
+
     /** 取某风格提示词（index 从 1 开始；0/非法返回 null） */
     fun promptForIndex(index: Int): String? =
-        loadStyles().firstOrNull { it.index == index }?.prompt?.takeIf { it.isNotBlank() }
+        styleAt(index)?.prompt?.takeIf { it.isNotBlank() }
 
     /** 当前书已选风格 index（0=未选） */
     fun styleIndex(book: Book?): Int {
