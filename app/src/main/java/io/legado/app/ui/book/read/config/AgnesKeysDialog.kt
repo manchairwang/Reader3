@@ -70,6 +70,8 @@ class AgnesKeysDialog : BaseDialogFragment(R.layout.dialog_agnes_keys) {
         PicGenConfig.sensenovaKeysCn = v.findViewById<EditText>(R.id.et_sensenova_keys_cn).text.toString().trim()
         PicGenConfig.sensenovaKeysCom = v.findViewById<EditText>(R.id.et_sensenova_keys_com).text.toString().trim()
         PicGenConfig.nimKeys = v.findViewById<EditText>(R.id.et_nim_keys).text.toString().trim()
+        //同步写备份(外部文件), 防清数据/升级异常丢 key
+        PicGenConfig.backupKeys()
     }
 
     private fun etText(id: Int): String? =

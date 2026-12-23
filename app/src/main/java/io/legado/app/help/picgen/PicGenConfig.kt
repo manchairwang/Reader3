@@ -103,9 +103,55 @@ by appCtx.getSharedPreferences("picgen", Context.MODE_PRIVATE) {
         get() = getString("picGenNimKeys", null) ?: ""
         set(value) = putString("picGenNimKeys", value)
 
+    //key 备份(防升级/清数据丢 key): 保存 key 时同步写 JSON 备份, 读取时 prefs 为空则自动回填。
+    //备份放 getExternalFilesDir——同签名覆盖安装不会动它, 清数据(prefs 清空而外部目录保留)
+    //时兜底恢复; 完整卸载会连外部目录一起删, 那是系统行为无解, 靠 WebDav 备份。
+    private val keyBackupFile: File?
+        get() = runCatching {
+            appCtx.getExternalFilesDir(null)?.let { File(it, "picgen_keys_backup.json") }
+        }.getOrNull()
+
+    /** 把 5 组 key 写入备份文件(保存时调用) */
+    fun backupKeys() {
+        val f = keyBackupFile ?: return
+        runCatching {
+            val obj = com.google.gson.JsonObject()
+            obj.addProperty("agnesCn", agnesKeysCn)
+            obj.addProperty("agnesCom", agnesKeysCom)
+            obj.addProperty("sensenovaCn", sensenovaKeysCn)
+            obj.addProperty("sensenovaCom", sensenovaKeysCom)
+            obj.addProperty("nim", nimKeys)
+            f.writeText(obj.toString())
+        }
+    }
+
+    /** prefs 里没有 key 且备份文件有内容时自动回填(app 启动时调用) */
+    fun restoreKeysIfEmpty() {
+        val f = keyBackupFile ?: return
+        if (!f.exists()) return
+        val hasAnyKey = agnesKeysCn.isNotBlank() || agnesKeysCom.isNotBlank() ||
+            sensenovaKeysCn.isNotBlank() || sensenovaKeysCom.isNotBlank() || nimKeys.isNotBlank()
+        if (hasAnyKey) return
+        runCatching {
+            val obj = com.google.gson.JsonParser.parseString(f.readText()).asJsonObject
+            fun str(k: String) = runCatching { obj.get(k)?.asString }.getOrNull() ?: ""
+            agnesKeysCn = str("agnesCn")
+            agnesKeysCom = str("agnesCom")
+            sensenovaKeysCn = str("sensenovaCn")
+            sensenovaKeysCom = str("sensenovaCom")
+            nimKeys = str("nim")
+            io.legado.app.utils.LogUtils.d("PicGenConfig", "key 从备份回填完成")
+        }
+    }
+
     //运行时缓存：tailscale 网关可达状态（不持久化，每 10 分钟刷新）
     @Volatile
     var omniWinReachable: Boolean = false
     @Volatile
     var omniCatReachable: Boolean = false
+
+    init {
+        //app 进程启动即尝试回填(清数据场景)
+        restoreKeysIfEmpty()
+    }
 }
