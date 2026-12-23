@@ -55,17 +55,21 @@ object DefaultData {
             }
         }
         //内置百度汉语词典补种: dict.baidu.com 改成 SPA 了, 老规则查出来是空页;
-        //只在用户没自己改过 urlRule(还是旧默认值)或压根没这条时替换
+        //1.3.31 的规则又漏了 <style>, 新页面里的 CSS 被 setHtml 当文本显示成"乱码"
+        //只在 urlRule 还是我们发过的默认值(没被用户改过)或压根没这条时替换
         if (!LocalConfig.baiduDictSeeded) {
             Coroutine.async {
                 val name = "百度汉语"
-                val oldUrl = "https://dict.baidu.com/s?wd={{key}}"
+                val oldUrls = setOf(
+                    "https://dict.baidu.com/s?wd={{key}}",
+                    "https://dict.baidu.com/s?wd={{key}},{\"headers\":{\"User-Agent\":\"Mozilla/5.0 (compatible; Baiduspider/2.0; +http://www.baidu.com/search/spider.html)\"}}"
+                )
                 val cur = appDb.dictRuleDao.getByName(name)
                 val newRule = dictRules.firstOrNull { it.name == name }
                 if (newRule != null) {
                     if (cur == null) {
                         appDb.dictRuleDao.insert(newRule)
-                    } else if (cur.urlRule == oldUrl) {
+                    } else if (cur.urlRule in oldUrls) {
                         appDb.dictRuleDao.insert(
                             newRule.copy(enabled = cur.enabled, sortNumber = cur.sortNumber)
                         )
