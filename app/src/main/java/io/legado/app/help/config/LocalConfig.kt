@@ -124,11 +124,11 @@ by appCtx.getSharedPreferences("local", Context.MODE_PRIVATE) {
             putBoolean("deleteBookOriginal", value)
         }
 
-    //内置百度汉语词典规则是否已补种(dict.baidu.com 改 SPA 后旧 urlRule 查不到; 新页带 <style>)
+    //内置百度汉语词典规则是否已补种(dict.baidu.com 改 SPA; <style>乱码; 拼音头被误删)
     var baiduDictSeeded: Boolean
-        get() = getBoolean("baiduDictSeedV2", false)
+        get() = getBoolean("baiduDictSeedV3", false)
         set(value) {
-            putBoolean("baiduDictSeedV2", value)
+            putBoolean("baiduDictSeedV3", value)
         }
 
     var appCrash: Boolean
