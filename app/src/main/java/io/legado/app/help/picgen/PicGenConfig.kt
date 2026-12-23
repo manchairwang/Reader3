@@ -9,7 +9,7 @@ import io.legado.app.utils.putBoolean
 import io.legado.app.utils.putFloat
 import io.legado.app.utils.putString
 import splitties.init.appCtx
-import splitties.init.appCtx
+import java.io.File
 
 /**
  * 图片窗口配置（SharedPreferences，与 LocalConfig 同机制）
