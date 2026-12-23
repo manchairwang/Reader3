@@ -54,6 +54,28 @@ object DefaultData {
                 it.printOnDebug()
             }
         }
+        //内置百度汉语词典补种: dict.baidu.com 改成 SPA 了, 老规则查出来是空页;
+        //只在用户没自己改过 urlRule(还是旧默认值)或压根没这条时替换
+        if (!LocalConfig.baiduDictSeeded) {
+            Coroutine.async {
+                val name = "百度汉语"
+                val oldUrl = "https://dict.baidu.com/s?wd={{key}}"
+                val cur = appDb.dictRuleDao.getByName(name)
+                val newRule = dictRules.firstOrNull { it.name == name }
+                if (newRule != null) {
+                    if (cur == null) {
+                        appDb.dictRuleDao.insert(newRule)
+                    } else if (cur.urlRule == oldUrl) {
+                        appDb.dictRuleDao.insert(
+                            newRule.copy(enabled = cur.enabled, sortNumber = cur.sortNumber)
+                        )
+                    }
+                }
+                LocalConfig.baiduDictSeeded = true
+            }.onError {
+                it.printOnDebug()
+            }
+        }
     }
 
     /** 内置 Kokoro 规则 id 段(-205..-198), 与 defaultData/httpTTS.json 对应 */
