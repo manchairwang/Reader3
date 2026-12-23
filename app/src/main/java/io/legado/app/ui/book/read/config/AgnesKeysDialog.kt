@@ -1,5 +1,6 @@
 package io.legado.app.ui.book.read.config
 
+import android.content.Context
 import android.content.DialogInterface
 import android.os.Bundle
 import android.view.Gravity
@@ -72,6 +73,18 @@ class AgnesKeysDialog : BaseDialogFragment(R.layout.dialog_agnes_keys) {
         PicGenConfig.nimKeys = v.findViewById<EditText>(R.id.et_nim_keys).text.toString().trim()
         //同步写备份(外部文件), 防清数据/升级异常丢 key
         PicGenConfig.backupKeys()
+        //立即校验持久化: 读回刚写的值, 不一致说明 SharedPreferences 写入异常(用户实测
+        //"填了 key 点确定, 再编辑不显示")——不一致时用 editor.apply 强制重写一次
+        if (PicGenConfig.sensenovaKeysCn != v.findViewById<EditText>(R.id.et_sensenova_keys_cn).text.toString().trim()) {
+            io.legado.app.utils.LogUtils.d("AgnesKeys", "prefs 写入异常, 走 commit 重写")
+            (context?.getSharedPreferences("picgen", Context.MODE_PRIVATE))?.edit()
+                ?.putString("picGenSensenovaKeysCn", PicGenConfig.sensenovaKeysCn)
+                ?.putString("picGenSensenovaKeysCom", PicGenConfig.sensenovaKeysCom)
+                ?.putString("picGenNimKeys", PicGenConfig.nimKeys)
+                ?.putString("picGenAgnesKeysCn", PicGenConfig.agnesKeysCn)
+                ?.putString("picGenAgnesKeysCom", PicGenConfig.agnesKeysCom)
+                ?.commit()
+        }
     }
 
     private fun etText(id: Int): String? =
