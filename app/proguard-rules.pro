@@ -140,3 +140,9 @@ cn.hutool.core.util.**{*;}
 # Throwable
 -keepnames class * extends java.lang.Throwable
 -keepclassmembernames,allowobfuscation class * extends java.lang.Throwable{*;}
+
+# Gson JsonToken 不许被 R8 拆箱(enum unboxing)
+# 1.3.28 手机实测: ClassCastException 无 message, 帧 b.v:10 → 反查 mapping 是
+# R8 合成类 JsonToken$EnumUnboxingLocalUtility.m(Iterator), 拆箱后的"不可达"分支
+# 直接抛 new ClassCastException()。keep 掉枚举本体即禁用拆箱
+-keep enum com.google.gson.stream.JsonToken { *; }

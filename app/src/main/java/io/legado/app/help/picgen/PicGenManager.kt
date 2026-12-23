@@ -2086,7 +2086,9 @@ object PicGenManager {
                         //因此看不到定位信息)。取栈顶 3 帧, 完整堆栈进进化日志
                         val frames = e.stackTrace.take(3)
                             .joinToString(" <- ") {
-                                "${it.className.substringAfterLast('.')}.${it.methodName}:${it.lineNumber}"
+                                //打印完整类名(1.3.28 只打简单名"g2.a:697", 同名包序混淆名冲突,
+                                //靠 mapping 反查要扫 50 万行才能确认是哪个类)
+                                "${it.className}.${it.methodName}:${it.lineNumber}"
                             }
                         evoLog("生图失败堆栈: ${e.message ?: e.javaClass.name}\n${e.stackTrace.take(8).joinToString("\n")}")
                         val transient = msg.contains("冷却中") || msg.contains("没有启用") ||
