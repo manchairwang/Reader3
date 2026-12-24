@@ -1417,26 +1417,30 @@ class ReadBookActivity : BaseReadBookActivity(),
                 }
             }
             postDelayed(picRecheckRunnable, 3000L)
-            //排版位移容错: 仅当同章缓存里存在与当前页文字近乎相同的图时临时顶上
-            //(页边界随字号/行距挪动导致 key 对不上)。只做展示:
-            //绝不 adopt 成本页缓存——否则本页被判"已就绪", 不再重新生图,
-            //相邻页依次照抄同一张图(用户实测: 连续几页同一张图且不生图)
+            //排版位移复用: 改边距/字号/行距后页边界挪动, key 对不上但内容是同一页。
+            //高相似(≥0.55, 即"差一两行")直接认领写缓存——否则整章几十张图全部
+            //重新生成, 纯烧模型。认领后 isReady 命中, 预取调度也不再打模型。
+            //(调度侧 reuseShiftedCaches 会把整章其余页一并搬, 这里只管当前页)
             if (chapterIndex >= 0 && pageText.isNotBlank()) {
                 lifecycleScope.launch {
                     //整段兜住: 查库/读章节/解码图任一抛异常都不该崩阅读界面
                     runCatching {
-                        val alt = PicGenManager.findSimilarCachedKey(chapterIndex, pageText)
+                        val src = PicGenManager.adoptBestCachedMatch(chapterIndex, pageText, key)
                             ?: return@launch
                         if (key != currentPicKey || hasImage()) return@launch
-                        PicGenManager.cachedBitmap(alt)?.let {
-                            LogUtils.d("PicGen", "位移容错临时展示 $alt (当前 $key, 仍会重新生图)")
+                        //认领的磁盘拷贝是异步的, 直接取源图上屏(源 key 一定有图)
+                        PicGenManager.cachedBitmap(src)?.let {
+                            LogUtils.d("PicGen", "位移复用认领 $src → $key (免重新生成)")
+                            PicGenManager.onImageShown(key)
+                            lastShownPicKey = key
                             setBitmap(it)
-                            showInfo(PicGenManager.infoFor(alt))
-                            //注意: 不取消本页在途生图任务——容错图只是临时顶上,
-                            //真图完成后 onImageReady 会用正确的 key 覆盖显示
+                            showInfo(PicGenManager.infoFor(src))
+                            //已认领=本页就绪: 停掉兜底复查 + 撤在途生图任务
+                            removeCallbacks(picRecheckRunnable)
+                            PicGenManager.cancelGenJob(key)
                         }
                     }.onFailure {
-                        LogUtils.e("PicGen", "位移容错失败: ${it.message}")
+                        LogUtils.e("PicGen", "位移复用失败: ${it.message}")
                     }
                 }
             }

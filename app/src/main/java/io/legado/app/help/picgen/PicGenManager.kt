@@ -1578,6 +1578,9 @@ object PicGenManager {
         if (!PicGenConfig.windowShow) return
         val pages = lastPages
         if (pages.isEmpty()) return
+        //排版位移复用先行: 改边距/字号后整章 key 全变, 先把老图搬进新 key,
+        //下面的 isReady 判定就会全部命中, 不再打模型(见 reuseShiftedCaches)
+        runCatching { reuseShiftedCaches() }
         val R = avgReadMs().takeIf { it > 0 } ?: DEFAULT_READ_MS
         //G 优先成功样本中位数(失败样本会把 G 抬到 58s+, 截止窗收缩到 8 页外全不排)
         val G = successGenTimeMs().takeIf { it > 0 } ?: avgGenTimeMs().takeIf { it > 0 } ?: DEFAULT_GEN_MS
@@ -1656,6 +1659,11 @@ object PicGenManager {
     private fun isReady(cacheKey: String): Boolean {
         if (memCache.get(cacheKey) != null) return true
         return File(cacheDir, "$cacheKey.png").exists()
+    }
+
+    /** 撤掉某页在途的生图任务(缓存已被认领复用时调用, 免得白打模型) */
+    fun cancelGenJob(cacheKey: String) {
+        scope.launch { jobsMutex.withLock { jobs.remove(cacheKey) }?.cancel() }
     }
 
     // ---- 通用图: 一段(~30页)共用一张, 前后页文本汇聚成提示词, 每几十页自动换新 ----
@@ -3349,45 +3357,83 @@ object PicGenManager {
     }
 
     /**
-     * 排版位移容错: 精确 key 未命中时, 在同章缓存里找"同一页文字"的图。
-     * key 是"章号+页首字符偏移", 字号/行距/窗口宽度变化会挪动页边界,
-     * 老缓存对不上号——缓存里有图窗口却空白(用户实测)。
-     *
-     * 只返回**近乎同文**的图(阈值 0.90), 且只用于临时展示, 不写本页缓存:
-     * 相似度低到相邻页也能过 (旧阈值 0.35) 时, 邻页的图会被当成本页的图"认领",
-     * 本页因此被判定已就绪而不再生图 —— 表现就是连续几页同一张图。
+     * 同上, 但阈值降到 0.55 且**认领写缓存**: 用户调边距/字号/行距后页边界只挪几行,
+     * 相同的内容换了新 key, 若不认领, 整章几十张图全部重新生成(纯烧模型)。
+     * 0.55 = "差一两行"的页面; 邻页(同段文字占比 <40%)到不了这个分。
+     * 阈值比展示容错(0.90)激进: 写缓存错了会顶掉一张本该新生成的图, 但对比整章
+     * 重新生成的代价, 偶尔多认领一张邻页是可接受的。
      */
-    suspend fun findSimilarCachedKey(chapterIndex: Int, pageText: String): String? =
-        withContext(Dispatchers.IO) {
-            //key 带 "b{hash}-" 书前缀: 同章候选必须限本书, 否则位移容错会把别书同章号的图顶上来。
-            //老 key(无前缀)不再参与容错——分不清属于哪本书, 宁可这一遍重新生成
-            val prefix = "c$chapterIndex@p"
-            val cands = cacheDir.list()?.filter { f ->
-                f.endsWith(".png") && f.contains("-$prefix")
-            } ?: return@withContext null
-            if (cands.isEmpty() || pageText.isBlank()) return@withContext null
-            val book = ReadBook.book ?: return@withContext null
-            val chapter = appDb.bookChapterDao.getChapter(book.bookUrl, chapterIndex)
-                ?: return@withContext null
-            val content = BookHelp.getContent(book, chapter) ?: return@withContext null
-            val target = triGrams(pageText)
-            if (target.isEmpty()) return@withContext null
-            var bestKey: String? = null
-            var bestScore = 0.90
-            val window = pageText.length + 80
-            for (f in cands) {
-                val pos = f.removeSuffix(".png").substringAfterLast("@p").toIntOrNull() ?: continue
-                if (pos >= content.length) continue
-                val seg = content.substring(pos, minOf(content.length, pos + window))
-                val score = jaccard(target, triGrams(seg))
-                if (score > bestScore) {
-                    bestScore = score
-                    bestKey = f.removeSuffix(".png")
-                }
+    suspend fun adoptBestCachedMatch(chapterIndex: Int, pageText: String, newKey: String): String? {
+        val src = matchShiftedCache(chapterIndex, pageText, minScore = 0.55) ?: return null
+        if (src != newKey) adoptCache(newKey, src)
+        return src
+    }
+
+    /**
+     * 相似度匹配核心: 在同章缓存文件里找与 pageText 最像的 key。
+     * @param minScore 最低 Jaccard 三元组相似度
+     */
+    private suspend fun matchShiftedCache(
+        chapterIndex: Int,
+        pageText: String,
+        minScore: Double = 0.90
+    ): String? = withContext(Dispatchers.IO) {
+        //key 带 "b{hash}-" 书前缀: 同章候选必须限本书, 否则位移容错会把别书同章号的图顶上来。
+        //老 key(无前缀)不再参与容错——分不清属于哪本书, 宁可这一遍重新生成
+        val prefix = "c$chapterIndex@p"
+        val cands = cacheDir.list()?.filter { f ->
+            f.endsWith(".png") && f.contains("-$prefix")
+        } ?: return@withContext null
+        if (cands.isEmpty() || pageText.isBlank()) return@withContext null
+        val book = ReadBook.book ?: return@withContext null
+        val chapter = appDb.bookChapterDao.getChapter(book.bookUrl, chapterIndex)
+            ?: return@withContext null
+        val content = BookHelp.getContent(book, chapter) ?: return@withContext null
+        val target = triGrams(pageText)
+        if (target.isEmpty()) return@withContext null
+        var bestKey: String? = null
+        var bestScore = minScore
+        val window = pageText.length + 80
+        for (f in cands) {
+            val pos = f.removeSuffix(".png").substringAfterLast("@p").toIntOrNull() ?: continue
+            if (pos >= content.length) continue
+            val seg = content.substring(pos, minOf(content.length, pos + window))
+            val score = jaccard(target, triGrams(seg))
+            if (score > bestScore) {
+                bestScore = score
+                bestKey = f.removeSuffix(".png")
             }
-            if (bestKey != null) LogUtils.d(TAG, "位移容错命中: $bestKey (${"%.2f".format(bestScore)})")
-            bestKey
         }
+        if (bestKey != null) LogUtils.d(TAG, "位移容错命中: $bestKey (${"%.2f".format(bestScore)})")
+        bestKey
+    }
+
+    /**
+     * 调度侧整批复用: 预取前对未就绪页逐页跑 [matchShiftedCache](0.90),
+     * 命中即 adoptCache 认领——用户改边距/字号后整章页 key 全变, 这里把
+     * 老图搬进新 key, 预取循环看到的就是"已就绪", 不再打模型。
+     * 每轮预取都重扫: 翻页/换书后新出现的 miss 页持续被搬。
+     */
+    private suspend fun reuseShiftedCaches() {
+        //只搬本页组里"文字够长"且未就绪的页; 认领后 isReady 命中, 下一轮 todo 自动缩小
+        val todo = lastPages.filter { it.second.length >= 20 && !isReady(it.first) }
+        if (todo.isEmpty()) return
+        var reused = 0
+        for ((key, text) in todo) {
+            val chapterIndex = key.substringAfterLast("-c").substringBefore("@").toIntOrNull()
+            if (chapterIndex == null) continue
+            val src = matchShiftedCache(chapterIndex, text) ?: continue
+            if (src != key) {
+                adoptCache(key, src)
+                reused++
+                //认领即就绪: 撤掉该页可能在途的生图任务, 不再白打模型
+                jobsMutex.withLock { jobs.remove(key) }?.cancel()
+            }
+        }
+        if (reused > 0) {
+            LogUtils.d(TAG, "排版复用: $reused/${todo.size} 张老图直接认领, 免重新生成")
+        }
+    }
 
     private fun triGrams(s: String): Set<String> {
         val t = s.filterNot { it.isWhitespace() }
