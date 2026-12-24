@@ -3385,25 +3385,27 @@ object PicGenManager {
      * 重新生成的代价, 偶尔多认领一张邻页是可接受的。
      */
     suspend fun adoptBestCachedMatch(chapterIndex: Int, pageText: String, newKey: String): String? {
-        val src = matchShiftedCache(chapterIndex, pageText, minScore = 0.55) ?: return null
+        val bookPrefix = newKey.substringBefore("-c")
+        val src = matchShiftedCache(chapterIndex, pageText, bookPrefix, minScore = 0.55) ?: return null
         if (src != newKey) adoptCache(newKey, src)
         return src
     }
 
     /**
      * 相似度匹配核心: 在同章缓存文件里找与 pageText 最像的 key。
+     * @param bookPrefix 本书 key 前缀("b{hash}"), 候选必须同书——只按章号过滤会把
+     * 别书同章号的图顶上来(用户实测: 新书用了旧书的图)。老 key(无前缀)不再参与。
      * @param minScore 最低 Jaccard 三元组相似度
      */
     private suspend fun matchShiftedCache(
         chapterIndex: Int,
         pageText: String,
+        bookPrefix: String,
         minScore: Double = 0.90
     ): String? = withContext(Dispatchers.IO) {
-        //key 带 "b{hash}-" 书前缀: 同章候选必须限本书, 否则位移容错会把别书同章号的图顶上来。
-        //老 key(无前缀)不再参与容错——分不清属于哪本书, 宁可这一遍重新生成
         val prefix = "c$chapterIndex@p"
         val cands = cacheDir.list()?.filter { f ->
-            f.endsWith(".png") && f.contains("-$prefix")
+            f.endsWith(".png") && f.startsWith("$bookPrefix-") && f.contains("-$prefix")
         } ?: return@withContext null
         if (cands.isEmpty() || pageText.isBlank()) return@withContext null
         val book = ReadBook.book ?: return@withContext null
@@ -3443,7 +3445,8 @@ object PicGenManager {
         for ((key, text) in todo) {
             val chapterIndex = key.substringAfterLast("-c").substringBefore("@").toIntOrNull()
             if (chapterIndex == null) continue
-            val src = matchShiftedCache(chapterIndex, text) ?: continue
+            val bookPrefix = key.substringBefore("-c")
+            val src = matchShiftedCache(chapterIndex, text, bookPrefix) ?: continue
             if (src != key) {
                 adoptCache(key, src)
                 reused++
