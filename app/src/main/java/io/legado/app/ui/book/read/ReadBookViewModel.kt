@@ -330,6 +330,55 @@ class ReadBookViewModel(application: Application) : BaseViewModel(application) {
         }
     }
 
+    /**
+     * 字数骤降自动换源: 当前章字数不足前几章稳定基准的1/3时触发,
+     * 候选源必须在当前章位取到达标字数才换
+     */
+    fun autoChangeSourceByWordCount(alert: Triple<Int, Int, Int>) {
+        val (chapterIndex, baseline, threshold) = alert
+        val book = ReadBook.book ?: return
+        if (ReadBook.bookSource == null || book.isLocal) return
+        execute {
+            val oldBook = book.copy()
+            val sources = appDb.bookSourceDao.allTextEnabledPart
+            flow {
+                for (source in sources) {
+                    if (source.getBookSource() != null) {
+                        emit(source.getBookSource()!!)
+                    }
+                }
+            }.mapParallelSafe(AppConfig.threadCount) { source ->
+                val candidate = WebBook.preciseSearchAwait(
+                    source, book.name, book.author
+                ).getOrNull() ?: throw NoStackTraceException("未搜索到")
+                if (candidate.tocUrl.isEmpty()) {
+                    WebBook.getBookInfoAwait(source, candidate)
+                }
+                val toc = WebBook.getChapterListAwait(source, candidate).getOrThrow()
+                val chapter = toc.getOrNull(chapterIndex)
+                    ?: throw NoStackTraceException("章号不匹配")
+                val content = WebBook.getContentAwait(
+                    source, candidate, chapter, toc.getOrNull(chapterIndex + 1)?.url, false
+                )
+                val len = content.length
+                if (len < threshold) {
+                    throw NoStackTraceException("字数不足: $len")
+                }
+                Triple(candidate, toc, len)
+            }.take(1).onEach { (candidate, toc, len) ->
+                oldBook.migrateTo(candidate, toc)
+                ReadBook.upMsg("字数骤降已自动换源(${len}/${baseline})")
+                changeTo(candidate, toc)
+            }.onEmpty {
+                throw NoStackTraceException("没有字数达标的源")
+            }.onCompletion {
+                ReadBook.upMsg(null)
+            }.catch {
+                AppLog.put("字数骤降自动换源失败\n${it.localizedMessage}", it)
+            }.collect()
+        }
+    }
+
     fun openChapter(index: Int, durChapterPos: Int = 0, success: (() -> Unit)? = null) {
         ReadBook.openChapter(index, durChapterPos, success = success)
     }

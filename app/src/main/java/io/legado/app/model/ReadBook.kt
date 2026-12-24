@@ -95,6 +95,44 @@ object ReadBook : CoroutineScope by MainScope() {
     val preDownloadSemaphore = Semaphore(2)
     val executor = globalExecutor
 
+    /* 字数骤降检测: 最近章节净化后字数(章号 to 字数), 换书清空 */
+    private val recentChapterWordCounts = linkedMapOf<Int, Int>()
+    private var wordCountAlertedIndex = -1
+
+    /**
+     * 章节内容加载完成后记录字数并检测骤降:
+     * 前几章字数相对稳定(最多差3倍)时建立基准, 之后章节字数不足基准1/3 → 发事件自动换源
+     */
+    private fun checkWordCountDrop(book: Book, chapter: BookChapter, contents: List<String>) {
+        if (book.isLocal || !AppConfig.autoChangeSource) {
+            recentChapterWordCounts.clear()
+            return
+        }
+        synchronized(recentChapterWordCounts) {
+            val len = contents.sumOf { it.length }
+            recentChapterWordCounts[chapter.index] = len
+            //只保留最近5章滑动窗口
+            while (recentChapterWordCounts.size > 5) {
+                recentChapterWordCounts.remove(recentChapterWordCounts.keys.first())
+            }
+            if (chapter.index <= wordCountAlertedIndex) return
+            val sorted = recentChapterWordCounts.values.sorted()
+            if (sorted.size < 3) return
+            //字数相对稳定: 最大不超过最小3倍, 取中位数为基准
+            if (sorted.last() > sorted.first() * 3) return
+            val baseline = sorted[sorted.size / 2]
+            if (baseline < 500) return
+            val threshold = baseline / 3
+            if (len < threshold) {
+                wordCountAlertedIndex = chapter.index
+                postEvent(
+                    EventBus.AUTO_CHANGE_SOURCE,
+                    Triple(chapter.index, baseline, threshold)
+                )
+            }
+        }
+    }
+
     fun resetData(book: Book) {
         ReadBook.book = book
         readRecord.bookName = book.name
@@ -121,6 +159,10 @@ object ReadBook : CoroutineScope by MainScope() {
             loadingChapters.clear()
             downloadedChapters.clear()
             downloadFailChapters.clear()
+        }
+        synchronized(recentChapterWordCounts) {
+            recentChapterWordCounts.clear()
+            wordCountAlertedIndex = -1
         }
     }
 
@@ -710,6 +752,7 @@ object ReadBook : CoroutineScope by MainScope() {
             )
             val contents = contentProcessor
                 .getContent(book, chapter, content, includeTitle = false)
+            checkWordCountDrop(book, chapter, contents.textList)
             ensureActive()
             val textChapter = ChapterProvider.getTextChapterAsync(
                 this, book, chapter, displayTitle, contents, simulatedChapterSize

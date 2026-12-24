@@ -293,6 +293,8 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
                 viewModel.onLoadWordCountChecked(item.isChecked)
             }
 
+            R.id.menu_min_word_count -> showMinWordCountDialog()
+
             R.id.menu_start_stop -> viewModel.startOrStopSearch()
             R.id.menu_source_manage -> startActivity<BookSourceActivity>()
             R.id.menu_close -> dismissAllowingStateLoss()
@@ -314,6 +316,28 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
             }
         }
         return false
+    }
+
+    /**
+     * 屏蔽字数阈值设置对话框
+     */
+    private fun showMinWordCountDialog() {
+        val editText = android.widget.EditText(context).apply {
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            hint = "0"
+            setText(AppConfig.changeSourceMinWordCount.takeIf { it > 0 }?.toString() ?: "")
+        }
+        context?.alert(R.string.min_word_count_setting) {
+            setMessage("屏蔽当前章字数低于该值的书源(0为关闭)\n只过滤显示, 不会重新搜索")
+            customView { editText }
+            cancelButton()
+            okButton {
+                editText.text.toString().toIntOrNull()?.let {
+                    AppConfig.changeSourceMinWordCount = it.coerceIn(0, 1000000)
+                }
+                viewModel.onMinWordCountChanged()
+            }
+        }
     }
 
     private fun scrollToDurSource() {
