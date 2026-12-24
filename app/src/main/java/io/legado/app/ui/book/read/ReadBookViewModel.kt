@@ -339,13 +339,12 @@ class ReadBookViewModel(application: Application) : BaseViewModel(application) {
         val book = ReadBook.book ?: return
         if (ReadBook.bookSource == null || book.isLocal) return
         execute {
-            val oldBook = book.copy()
             val sources = appDb.bookSourceDao.allTextEnabledPart
             flow {
                 for (source in sources) {
-                    if (source.getBookSource() != null) {
-                        emit(source.getBookSource()!!)
-                    }
+                    //当前源就在骤降, 没必要再搜自己
+                    if (source.bookSourceUrl == book.origin) continue
+                    source.getBookSource()?.let { emit(it) }
                 }
             }.mapParallelSafe(AppConfig.threadCount) { source ->
                 val candidate = WebBook.preciseSearchAwait(
@@ -366,7 +365,6 @@ class ReadBookViewModel(application: Application) : BaseViewModel(application) {
                 }
                 Triple(candidate, toc, len)
             }.take(1).onEach { (candidate, toc, len) ->
-                oldBook.migrateTo(candidate, toc)
                 ReadBook.upMsg("字数骤降已自动换源(${len}/${baseline})")
                 changeTo(candidate, toc)
             }.onEmpty {
