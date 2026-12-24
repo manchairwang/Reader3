@@ -1551,7 +1551,9 @@ object PicGenManager {
             if (windowAspectTag() != scheduleAspect) return@launch
             //diff：停掉不再需要的任务。上一轮可见页的在途任务保留至完成——
             //翻页后上一页的图可能马上被翻回看, 取消等于浪费已投入的生图算力(翻回时转圈重生成)
-            val keep = allKeys + prevVisibleKeys
+            //1.3.37: 任务集(整章预读)内的在途任务一律保留——空闲填充排的远页任务就是
+            //"为还没读到的页备图", 在 lastPages 范围内不该被 diff 取消
+            val keep = allKeys + prevVisibleKeys + lastPages.map { it.first }
             jobsMutex.withLock {
                 val toCancel = jobs.filterKeys { it !in keep }
                 toCancel.values.forEach { it.cancel() }
@@ -1620,6 +1622,10 @@ object PicGenManager {
         //并补排本页——停留时间越长, "来得及"的判断越宽, 图最终必出
         val dwellMs = now - curPageSince
         val dwellBoost = dwellMs >= 2 * R
+        //驻留越久升级范围越大: 2×R 解锁 3 页, 之后每多 1×R 解锁 2 页, 封顶视界——
+        //停读时把整段视界全排真图, 用户回来翻页全是命中
+        val dwellReach = if (!dwellBoost) 0
+            else (3 + 2 * ((dwellMs - 2 * R) / R)).toInt().coerceAtMost(pages.size - 1)
         for ((i, page) in pages.withIndex()) {
             if (i <= 1) continue
             val key = page.first
@@ -1634,8 +1640,8 @@ object PicGenManager {
             if (deadlineOk(i, active)) {
                 predictedMiss.remove(key)
                 genFor(key, text); active++; scheduled++
-            } else if (dwellBoost && i <= 3) {
-                //近处页 + 读者驻留: 距离判断可能过时, 升级为真图
+            } else if (dwellBoost && i <= dwellReach) {
+                //驻留升级: 距离判断可能过时(读者停着, 没在按 R 的节奏翻), 停多久排多远
                 predictedMiss.remove(key)
                 genFor(key, text); active++; scheduled++
             } else {
@@ -1643,8 +1649,23 @@ object PicGenManager {
                 skipped++
             }
         }
-        //容量填充已删: "剩余槽位排更远页"生成的图读者到页时大概率用不上(迟到),
-        //每次都是一次真实模型调用; 这些页现在由 predictedMiss → 通用图覆盖。
+        //空闲容量填充: deadlineOk 之外的更远页, 只要有空闲并发槽就排上。
+        //旧版担心"迟到的图浪费一次模型调用"而删掉——但用户就绪率优先:
+        //生成的图都会落缓存, 同一 key 下次到页直接命中; 读者驻留/停读时
+        //槽位闲着也是闲着, 宁可多备图也不让翻页转圈。仅在 knobFill 开时启用。
+        if (knobFill == 1) {
+            for ((i, page) in pages.withIndex()) {
+                if (active >= knobMaxConcurrent) break
+                if (i <= 1) continue
+                val key = page.first
+                val text = page.second
+                if (isReady(key)) { predictedMiss.remove(key); continue }
+                if (jobs.containsKey(key)) continue
+                if (now - (lastFailAt[key] ?: 0L) < (lastFailBackoff[key] ?: knobBackoffSec * 1000L)) continue
+                predictedMiss.remove(key)
+                genFor(key, text); active++; scheduled++
+            }
+        }
         //只在预测到有 miss 页且通用图缺失时, 补一张通用图
         if (predictedMiss.isNotEmpty() && pages.any { predictedMiss[it.first] == true }) {
             scheduleGenericIfMissing(pages)

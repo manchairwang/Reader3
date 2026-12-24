@@ -36,8 +36,9 @@ by appCtx.getSharedPreferences("picgen", Context.MODE_PRIVATE) {
         set(value) = putBoolean(PreferKey.picGenIncludeFullText, value)
 
     //全文预读生成：翻页时把当前章剩余所有页送入生图（缓存复用，跳页自动放弃旧任务）
+    //1.3.37 起默认开: 就绪率优先, 空闲并发槽把后面整章页都备上图
     var prefetchWholeBook: Boolean
-        get() = if (contains(PreferKey.picGenPrefetchWholeBook)) getBoolean(PreferKey.picGenPrefetchWholeBook) else false
+        get() = if (contains(PreferKey.picGenPrefetchWholeBook)) getBoolean(PreferKey.picGenPrefetchWholeBook) else true
         set(value) = putBoolean(PreferKey.picGenPrefetchWholeBook, value)
 
     //竖屏：图片窗口高度占屏幕高度比例（旧默认 0.30 自动升级 0.45）
