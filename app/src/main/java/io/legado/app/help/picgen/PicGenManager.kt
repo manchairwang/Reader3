@@ -1479,7 +1479,9 @@ object PicGenManager {
 
     /** UI: 取某页的通用图(未预测 miss 或未就绪返回 null) */
     fun genericBitmapFor(cacheKey: String): Bitmap? {
-        if (!isPredictedMiss(cacheKey)) return null
+        //1.3.38: 不再要求 isPredictedMiss(标记在翻页时被 retainAll 清掉)——
+        //本页真图未就绪时, 只要本段通用图存在就直接顶上, 真图 onImageReady 再覆盖。
+        //原逻辑: 翻走再翻回 → 标记没了 → 通用图取不到 → 转圈重新生成(用户实测"退回丢图")
         val gkey = genericKeyFor(cacheKey) ?: return null
         return cachedBitmap(gkey)
     }
@@ -3372,8 +3374,13 @@ object PicGenManager {
         val src = File(cacheDir, "$fromKey.png")
         if (!src.exists()) return
         scope.launch {
-            runCatching { src.copyTo(dst, overwrite = false) }
-                .onSuccess { LogUtils.d(TAG, "横竖屏续显 $fromKey → $newKey") }
+            runCatching {
+                //临时名+改名: 直接 copyTo 目标, 半截文件被 cachedBitmap 的损坏检测
+                //delete 掉 → 图被误删重新生成(用户实测"退回丢图"); rename 原子生效
+                val tmp = File(cacheDir, "$newKey.tmp")
+                src.copyTo(tmp, overwrite = true)
+                if (!tmp.renameTo(dst)) tmp.delete()
+            }.onSuccess { LogUtils.d(TAG, "横竖屏续显 $fromKey → $newKey") }
         }
     }
 

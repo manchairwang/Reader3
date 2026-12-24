@@ -1399,15 +1399,16 @@ class ReadBookActivity : BaseReadBookActivity(),
                     ?: PicGenManager.genericBitmapFor(key)
                 if (bmp != null) {
                     runCatching {
-                        if (PicGenManager.isPredictedMiss(key)) {
-                            setBitmap(bmp)
-                            showInfo(PicGenManager.genericInfoFor(key))
-                        } else {
+                        //1.3.38: cachedBitmap 命中的才是本页真图(计就绪率);
+                        //通用图兜底(翻回页标记已被清)只展示不计——真图 onImageReady 会覆盖
+                        if (bmp === runCatching { PicGenManager.cachedBitmap(key) }.getOrNull()) {
                             PicGenManager.onImageShown(key)
                             lastShownPicKey = key
-                            setBitmap(bmp)
                             showInfo(PicGenManager.infoFor(key))
+                        } else {
+                            showInfo(PicGenManager.genericInfoFor(key) ?: PicGenManager.infoFor(key))
                         }
+                        setBitmap(bmp)
                     }
                 } else {
                     //未就绪继续等: 复查不再设次数上限(原 45×2s=90s 停, 但生图竞速超时
