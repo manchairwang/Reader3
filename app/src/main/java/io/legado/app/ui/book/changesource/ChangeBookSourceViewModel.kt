@@ -152,10 +152,10 @@ open class ChangeBookSourceViewModel(application: Application) : BaseViewModel(a
             } else {
                 defaultComparator
             }
-            //屏蔽字数过少的源: 只过滤显示, 不重新搜索; 没取到字数(-1)的不过滤
+            //屏蔽字数过少的源: 只过滤显示, 不重新搜索; 没取到字数(-1)的也屏蔽
             val minWordCount = AppConfig.changeSourceMinWordCount
             val showBooks = if (minWordCount > 0) {
-                searchBooks.filter { it.chapterWordCount < 0 || it.chapterWordCount >= minWordCount }
+                searchBooks.filter { it.chapterWordCount >= minWordCount }
             } else {
                 searchBooks
             }

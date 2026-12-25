@@ -306,7 +306,7 @@ class ChangeChapterSourceDialog() : BaseDialogFragment(R.layout.dialog_chapter_c
             setText(AppConfig.changeSourceMinWordCount.takeIf { it > 0 }?.toString() ?: "")
         }
         context?.alert(R.string.min_word_count_setting) {
-            setMessage("屏蔽本章字数低于该值的书源(0为关闭)\n只过滤显示, 不会重新搜索")
+            setMessage("屏蔽本章字数低于该值的书源, 未取到字数的也屏蔽(0为关闭)\n只过滤显示, 不会重新搜索")
             customView { editText }
             cancelButton()
             okButton {
