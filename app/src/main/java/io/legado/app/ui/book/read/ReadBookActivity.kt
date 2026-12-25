@@ -550,6 +550,7 @@ class ReadBookActivity : BaseReadBookActivity(),
             R.id.menu_re_segment -> ReadBook.book?.let {
                 it.setReSegment(!it.getReSegment())
                 item.isChecked = it.getReSegment()
+                cachedBookKeyPrefix = null
                 ReadBook.loadContent(false)
             }
 
@@ -566,6 +567,7 @@ class ReadBookActivity : BaseReadBookActivity(),
                 } else {
                     it.removeDelTag(Book.rubyTag)
                 }
+                cachedBookKeyPrefix = null
                 refreshContentAll(it)
             }
 
@@ -576,6 +578,7 @@ class ReadBookActivity : BaseReadBookActivity(),
                 } else {
                     it.removeDelTag(Book.hTag)
                 }
+                cachedBookKeyPrefix = null
                 refreshContentAll(it)
             }
 
@@ -1459,13 +1462,18 @@ class ReadBookActivity : BaseReadBookActivity(),
         return "${bookKeyPrefix()}a${PicGenManager.windowAspectTag()}-c$chIdx@p$pos"
     }
 
-    /** 每本书一个短散列前缀, 只在首次用到时算一次 */
+    /** 每本书一个短散列前缀, 只在首次用到时算一次。
+     *  指纹含替换净化/重新分段/去标签开关: 这些开关改变正文后, 生图缓存的位移认领
+     *  会拿旧排版图(如关替换前的图)顶上新页面——用户看到"关闭替换未生效"。
+     *  开关进指纹后 key 前缀变化, 旧图不再命中, 页面重新生成 */
     private var cachedBookKeyPrefix: String? = null
     private fun bookKeyPrefix(): String {
         cachedBookKeyPrefix?.let { return it }
         val book = ReadBook.book
-        val h = "${book?.name}:${book?.author}".hashCode()
-        val v = if (h < 0) h + Int.MAX_VALUE else h
+        val contentFlags = "${book?.getUseReplaceRule()}:${book?.getReSegment()}:" +
+            "${book?.getDelTag(Book.rubyTag)}:${book?.getDelTag(Book.hTag)}"
+        val h = "${book?.name}:${book?.author}:$contentFlags".hashCode()
+        val v = if (h < 0) h + Int.MAX_VALUE else 0 - h
         val p = "b${v.toString(36)}"
         cachedBookKeyPrefix = p
         return p
@@ -1972,6 +1980,9 @@ class ReadBookActivity : BaseReadBookActivity(),
             it.setUseReplaceRule(!it.getUseReplaceRule())
             ReadBook.saveRead()
             menu?.findItem(R.id.menu_enable_replace)?.isChecked = it.getUseReplaceRule()
+            //替换开关改变正文: 图片缓存前缀指纹失效, 旧图不得再被位移认领顶上新排版
+            cachedBookKeyPrefix = null
+            PicGenManager.resetReadyScores("替换净化开关")
             viewModel.replaceRuleChanged()
         }
     }
