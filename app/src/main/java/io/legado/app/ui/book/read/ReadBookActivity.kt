@@ -177,9 +177,8 @@ class ReadBookActivity : BaseReadBookActivity(),
         }
     private val replaceActivity =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
-            if (it.resultCode == RESULT_OK) {
-                viewModel.replaceRuleChanged()
-            }
+            //不依赖 RESULT_OK: 返回键退出(无 setResult)时规则也可能已改动, 一律刷新正文
+            viewModel.replaceRuleChanged()
         }
     private val searchContentActivity =
         registerForActivityResult(StartActivityContract(SearchContentActivity::class.java)) {

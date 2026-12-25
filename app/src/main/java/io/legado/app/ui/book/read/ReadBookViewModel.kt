@@ -588,6 +588,9 @@ class ReadBookViewModel(application: Application) : BaseViewModel(application) {
         execute {
             ReadBook.book?.let {
                 ContentProcessor.get(it.name, it.origin).upReplaceRules()
+                //清当前章节排版缓存强制重排: 图片 key 不变(已生成的图不动),
+                //但文字必须按新规则重新排版, 否则关替换后文字仍显示替换结果
+                ReadBook.clearTextChapter()
                 ReadBook.loadContent(resetPageOffset = false)
             }
         }
