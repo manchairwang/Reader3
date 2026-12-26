@@ -51,6 +51,29 @@
         app:showAsAction="never" />
 
     <item
+        android:id="@+id/menu_max_word_count"
+        android:title="@string/max_word_count_setting"
+        app:showAsAction="never" />
+
+    <item
+        android:id="@+id/menu_sort_mode"
+        android:title="@string/sort_mode">
+        <menu>
+            <group android:id="@+id/sort_mode_group" android:checkableBehavior="single">
+                <item
+                    android:id="@+id/menu_sort_quality"
+                    android:title="@string/sort_by_quality" />
+                <item
+                    android:id="@+id/menu_sort_speed"
+                    android:title="@string/sort_by_speed" />
+                <item
+                    android:id="@+id/menu_sort_word_count"
+                    android:title="@string/sort_by_word_count" />
+            </group>
+        </menu>
+    </item>
+
+    <item
         android:id="@+id/menu_load_info"
         android:title="@string/load_info"
         android:checkable="true"

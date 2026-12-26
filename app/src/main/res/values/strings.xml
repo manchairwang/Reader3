@@ -800,6 +800,11 @@
     <string name="select_theme">Switch default theme</string>
     <string name="sort_by_lastUpdateTime">Sort by update time</string>
     <string name="sort_by_respondTime">Sort by respond time</string>
+    <string name="sort_mode">Sort mode</string>
+    <string name="sort_by_quality">By source quality</string>
+    <string name="sort_by_speed">By speed</string>
+    <string name="sort_by_word_count">By word count</string>
+    <string name="max_word_count_setting">Max word count</string>
     <string name="search_content">Search content</string>
     <string name="rss_source_empty">Empty now!</string>
     <string name="explore_empty">Empty now!</string>

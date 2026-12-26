@@ -114,6 +114,22 @@ open class ChangeBookSourceViewModel(application: Application) : BaseViewModel(a
             .thenByDescending { SourceConfig.getSourceScore(it.origin) }
             .thenBy { it.originOrder }
     }
+    //响应快的排前面(-1 没测到的排最后), 同速再按质量排
+    private val respondTimeComparator by lazy {
+        compareByDescending<SearchBook> { it.respondTime > 0 }
+            .thenBy { it.respondTime }
+            .thenByDescending { SourceConfig.qualityScore(it.origin) }
+            .thenBy { it.originOrder }
+    }
+
+    /** 按用户选择的排序方式取比较器(0质量 1网速 2字数) */
+    private fun currentComparator(): Comparator<SearchBook> {
+        return when (AppConfig.changeSourceSortMode) {
+            1 -> respondTimeComparator
+            2 -> wordCountComparator
+            else -> defaultComparator
+        }
+    }
     private var task: Job? = null
     val bookMap = ConcurrentHashMap<String, Book>()
     val searchDataFlow = callbackFlow {
@@ -165,18 +181,16 @@ open class ChangeBookSourceViewModel(application: Application) : BaseViewModel(a
         }
     }.map {
         kotlin.runCatching {
-            val comparator = if (AppConfig.changeSourceLoadWordCount) {
-                wordCountComparator
-            } else {
-                defaultComparator
-            }
-            //屏蔽字数过少的源: 只过滤显示, 不重新搜索; 没取到字数(-1)的也屏蔽
+            //排序方式: 0质量降序 1网速(响应快在前) 2字数降序; 字数模式需已加载字数
+            val comparator = currentComparator()
+            //屏蔽字数过少/过多的源: 只过滤显示, 不重新搜索
             val minWordCount = AppConfig.changeSourceMinWordCount
-            val showBooks = if (minWordCount > 0) {
-                searchBooks.filter { it.chapterWordCount >= minWordCount }
-            } else {
-                searchBooks
+            val maxWordCount = AppConfig.changeSourceMaxWordCount
+            val showBooks = searchBooks.filter {
+                (minWordCount <= 0 || it.chapterWordCount >= minWordCount) &&
+                    (maxWordCount <= 0 || it.chapterWordCount in 0 until maxWordCount)
             }
+            showBooks.sortedWith(comparator)
             showBooks.sortedWith(comparator)
         }.onFailure {
             AppLog.put("换源排序出错\n${it.localizedMessage}", it)

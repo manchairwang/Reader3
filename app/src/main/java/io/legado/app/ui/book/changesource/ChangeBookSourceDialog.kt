@@ -151,6 +151,16 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
             ?.isChecked = AppConfig.changeSourceLoadToc
         binding.toolBar.menu.findItem(R.id.menu_load_word_count)
             ?.isChecked = AppConfig.changeSourceLoadWordCount
+        upSortMenuChecked()
+    }
+
+    /** 排序方式菜单勾选状态 */
+    private fun upSortMenuChecked() {
+        when (AppConfig.changeSourceSortMode) {
+            1 -> binding.toolBar.menu.findItem(R.id.menu_sort_speed)?.isChecked = true
+            2 -> binding.toolBar.menu.findItem(R.id.menu_sort_word_count)?.isChecked = true
+            else -> binding.toolBar.menu.findItem(R.id.menu_sort_quality)?.isChecked = true
+        }
     }
 
     private fun initRecyclerView() {
@@ -305,7 +315,21 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
                 viewModel.onLoadWordCountChecked(item.isChecked)
             }
 
-            R.id.menu_min_word_count -> showMinWordCountDialog()
+            R.id.menu_min_word_count -> showWordCountLimitDialog()
+            R.id.menu_max_word_count -> showWordCountLimitDialog(false)
+            R.id.menu_sort_quality, R.id.menu_sort_speed, R.id.menu_sort_word_count -> {
+                val mode = when (item.itemId) {
+                    R.id.menu_sort_speed -> 1
+                    R.id.menu_sort_word_count -> 2
+                    else -> 0
+                }
+                if (AppConfig.changeSourceSortMode != mode) {
+                    AppConfig.changeSourceSortMode = mode
+                    upSortMenuChecked()
+                    //只重排显示, 不重新搜索
+                    viewModel.onMinWordCountChanged()
+                }
+            }
 
             R.id.menu_start_stop -> viewModel.startOrStopSearch()
             R.id.menu_source_manage -> startActivity<BookSourceActivity>()
@@ -642,21 +666,38 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
     }
 
     /**
-     * 屏蔽字数阈值设置对话框
+     * 字数上下限设置对话框(isMin=true 下限, false 上限)
      */
-    private fun showMinWordCountDialog() {
+    private fun showWordCountLimitDialog(isMin: Boolean = true) {
+        val cur = if (isMin) {
+            AppConfig.changeSourceMinWordCount
+        } else {
+            AppConfig.changeSourceMaxWordCount
+        }
         val editText = android.widget.EditText(context).apply {
             inputType = android.text.InputType.TYPE_CLASS_NUMBER
             hint = "0"
-            setText(AppConfig.changeSourceMinWordCount.takeIf { it > 0 }?.toString() ?: "")
+            setText(cur.takeIf { it > 0 }?.toString() ?: "")
         }
-        context?.alert(R.string.min_word_count_setting) {
-            setMessage("屏蔽当前章字数低于该值的书源, 未取到字数的也屏蔽(0为关闭)\n只过滤显示, 不会重新搜索")
+        context?.alert(
+            if (isMin) R.string.min_word_count_setting else R.string.max_word_count_setting
+        ) {
+            setMessage(
+                if (isMin) {
+                    "屏蔽当前章字数低于该值的书源, 未取到字数的也屏蔽(0为关闭)\n只过滤显示, 不会重新搜索"
+                } else {
+                    "屏蔽当前章字数高于该值的书源(灌水/整页广告, 0为关闭)\n只过滤显示, 不会重新搜索"
+                }
+            )
             customView { editText }
             cancelButton()
             okButton {
                 editText.text.toString().toIntOrNull()?.let {
-                    AppConfig.changeSourceMinWordCount = it.coerceIn(0, 1000000)
+                    if (isMin) {
+                        AppConfig.changeSourceMinWordCount = it.coerceIn(0, 1000000)
+                    } else {
+                        AppConfig.changeSourceMaxWordCount = it.coerceIn(0, 1000000)
+                    }
                 }
                 viewModel.onMinWordCountChanged()
             }

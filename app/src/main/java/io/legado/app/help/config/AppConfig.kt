@@ -440,6 +440,24 @@ object AppConfig : SharedPreferences.OnSharedPreferenceChangeListener {
             appCtx.putPrefInt(PreferKey.changeSourceMinWordCount, value)
         }
 
+    /**
+     * 换源列表屏蔽字数过多的源(如整页广告灌水), 0为关闭
+     */
+    var changeSourceMaxWordCount: Int
+        get() = appCtx.getPrefInt(PreferKey.changeSourceMaxWordCount, 0)
+        set(value) {
+            appCtx.putPrefInt(PreferKey.changeSourceMaxWordCount, value)
+        }
+
+    /**
+     * 换源列表排序方式: 0=质量降序(默认) 1=网速升序(响应快在前) 2=字数降序
+     */
+    var changeSourceSortMode: Int
+        get() = appCtx.getPrefInt(PreferKey.changeSourceSortMode, 0)
+        set(value) {
+            appCtx.putPrefInt(PreferKey.changeSourceSortMode, value)
+        }
+
     var openBookInfoByClickTitle: Boolean
         get() = appCtx.getPrefBoolean(PreferKey.openBookInfoByClickTitle, true)
         set(value) {
