@@ -30,6 +30,7 @@ import io.legado.app.data.entities.BookSource
 import io.legado.app.data.entities.SearchBook
 import io.legado.app.databinding.DialogBookChangeSourceBinding
 import io.legado.app.help.config.AppConfig
+import io.legado.app.help.coroutine.Coroutine
 import io.legado.app.help.picgen.PicGenManager
 import io.legado.app.lib.dialogs.alert
 import io.legado.app.lib.theme.elevation
@@ -127,6 +128,7 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
         //换源成功 dismiss 本 Fragment 后, 残留的校对弹窗点击会走 Fragment 方法而崩溃;
         //Fragment 销毁即关掉校对弹窗
         closeVariantDialog()
+        aiPickJob?.cancel()
     }
 
     private fun showTitle() {
@@ -332,16 +334,22 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
     /**
      * 校对源文本: 逐个差异弹窗选正确用字, 正确源加分, 其余减分
      */
+    private var proofreading = false
+
     private fun startProofread() {
+        if (proofreading) return  //防菜单连点重入: AI 预判/取正文跑两遍
+        proofreading = true
         viewModel.stopSearch()
         waitDialog.setText("校对准备中…")
         waitDialog.show()
-        viewModel.proofreadText(
+        var coroutine: Coroutine<Unit>? = null
+        coroutine = viewModel.proofreadText(
             { done, total, name ->
                 waitDialog.setText("正在比对源文本 $done/$total\n$name")
             },
             { variants ->
                 waitDialog.dismiss()
+                proofreading = false
                 if (variants.isEmpty()) {
                     context?.toastOnUi("各源正文一致, 没有差异")
                 } else {
@@ -357,7 +365,8 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
                     //AI 预判: 后台逐处问 LLM 哪个写法通顺, 结果先到先用
                     //注意 ConcurrentHashMap 不接受 null 值——判不了的处不放入即可
                     val aiPicks = java.util.concurrent.ConcurrentHashMap<Int, String>()
-                    viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
+                    aiPickJob?.cancel()  //上一轮没跑完的预判作废
+                    aiPickJob = viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
                         deduped.forEachIndexed { i, v ->
                             val cands = v.writings.map { it.text }.filter { it.isNotEmpty() }
                             val pick = PicGenManager.judgeWriting(
@@ -373,12 +382,20 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
                 }
             }, { msg ->
                 waitDialog.dismiss()
-                context?.toastOnUi(msg)
+                proofreading = false
+                //用户在等待框点取消: 不弹错误提示
+                if (coroutine?.isCancelled != true) context?.toastOnUi(msg)
             })
+        //等待期可取消, 不硬等几十秒
+        waitDialog.setOnCancelListener {
+            coroutine?.cancel()
+            proofreading = false
+        }
     }
 
     // ===== 校对弹窗生命周期: 递归弹新框前必须关旧框, 否则残留弹窗堆叠+误触发onDismiss toast =====
     private var variantDialog: androidx.appcompat.app.AlertDialog? = null
+    private var aiPickJob: kotlinx.coroutines.Job? = null
 
     /** 程序性关闭当前校对弹窗(先置 null 使 onDismiss 不再当用户取消处理) */
     private fun closeVariantDialog() {
@@ -532,30 +549,37 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
         actionRow("这段不是正文(广告/声明), 忽略本处") { nextSkip() }
         actionRow("停止选择, 换到已确认吻合的最佳源") {
             val best = viewModel.bestOrigin(picked)
-            val searchBook = best?.let { viewModel.findSearchBook(it) }
-            if (searchBook != null) {
-                val name = originNames[best] ?: best
-                ctx.toastOnUi("推荐源「$name」, 正在换源…")
-                changeTo(searchBook)
-            } else {
+            if (best == null || confirmedCount == 0) {
                 ctx.toastOnUi(
                     if (confirmedCount > 0) "已按${confirmedCount}处确认结果调整源排序"
                     else "尚无确认, 排序未变"
                 )
+                return@actionRow
             }
+            //与早停同款: 列表找不到就兜底构造
+            val searchBook = viewModel.findSearchBook(best)
+                ?: SearchBook(
+                    bookUrl = "", origin = best,
+                    name = viewModel.name, author = viewModel.author
+                )
+            val name = originNames[best] ?: best
+            ctx.toastOnUi("推荐源「$name」, 正在换源…")
+            changeTo(searchBook)
         }
         variantDialog = ctx.alert(
             "第${index + 1}/${variants.size}处(已确认${confirmedCount}处) 点击正确用字"
         ) {
             customView { container }
             //关闭按钮: 最后一处为"完成", 其余为"关闭"(按已确认终止)
+            //按钮回调先置 null, 系统随后自动 dismiss 时 onDismiss 不再重复 toast
             if (index + 1 >= variants.size) {
                 positiveButton("完成") {
-                    closeVariantDialog()
+                    variantDialog = null
                     ctx.toastOnUi("全部确认完毕, 已按文本质量调整源排序")
                 }
             } else {
                 neutralButton("关闭") {
+                    variantDialog = null
                     if (confirmedCount > 0) {
                         ctx.toastOnUi("已按${confirmedCount}处确认结果调整源排序")
                     }
