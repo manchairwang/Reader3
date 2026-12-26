@@ -377,7 +377,7 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
                         }
                     }
                     showVariantsDialog(
-                        deduped, 0, allOrigins, 0,
+                        deduped, deduped.indices.toList(), allOrigins, 0,
                         allOrigins.toMutableSet(), aiPicks, originNames
                     )
                 }
@@ -406,12 +406,12 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
     }
 
     /**
-     * 每次确认一处差异: 一句话 pre+彩色词+post, 各写法并排着色, 选正确或跳到下一处
-     * picked = 按已确认写法仍全部吻合的源集合; 收缩到 1 个即提前结束
+     * 自适应出题: 每次从剩余差异里挑最能均分候选源的一题(最坏分组最小),
+     * 以最少题数锁定唯一源: picked = 与已确认写法仍全部吻合的源集合, remaining = 未问过的差异下标
      */
     private fun showVariantsDialog(
         variants: List<ChangeBookSourceViewModel.TextVariant>,
-        index: Int,
+        remaining: List<Int>,
         allOrigins: List<String>,
         confirmedCount: Int,
         picked: MutableSet<String>,
@@ -421,38 +421,8 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
         closeVariantDialog()
         //Fragment 已随换源成功 dismiss: 残留弹窗的点击直接吞掉, 防止 not attached 崩溃
         if (!isAdded) return
-        //早停: 已确认写法只剩一个源全部吻合——直接换源到该站, 保持当前阅读进度
-        if (picked.size <= 1) {
-            val winner = picked.firstOrNull()
-            if (winner == null) {
-                context?.toastOnUi("没有源与已选写法吻合, 校对结束")
-                return
-            }
-            val name = originNames[winner] ?: winner
-            //列表里找不到(分组过滤等)就按书名作者兜底构造, 保证一定能换
-            val searchBook = viewModel.findSearchBook(winner)
-                ?: SearchBook(
-                    bookUrl = "", origin = winner,
-                    name = viewModel.name, author = viewModel.author
-                )
-            context?.toastOnUi("已锁定源「$name」, 正在换源…")
-            closeVariantDialog()
-            changeTo(searchBook)
-            return
-        }
-        if (index >= variants.size) {
-            context?.toastOnUi("全部确认完毕, 已按文本质量调整源排序")
-            return
-        }
-        val variant = variants[index]
-        val colors = listOf(
-            "#D32F2F", "#1565C0", "#2E7D32", "#E65100", "#6A1B9A", "#00838F"
-        )
-        fun color(i: Int) = Color.parseColor(colors[i % colors.size])
-
-        //彩色写法直接做成可点击 span, 点词即选; 点击色块本身还要可滚, 用 LinkMovementMethod(触摸点击优先)
         val ctx = context ?: return
-        //全部答完的统一收尾: 推荐最佳源直接换源, 换源链路自己会关所有窗口并回阅读页
+        //全部答完/无题可问的统一收尾: 推荐最佳源直接换源, 换源链路自己会关所有窗口并回阅读页
         val finishAll = {
             if (confirmedCount > 0 && picked.isNotEmpty()) {
                 val best = viewModel.bestOrigin(picked)!!
@@ -470,12 +440,56 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
                 ctx.toastOnUi("全部确认完毕, 已按文本质量调整源排序")
             }
         }
-        val nextAfterConfirm = {
-            if (index + 1 < variants.size) {
-                showVariantsDialog(variants, index + 1, allOrigins, confirmedCount + 1, picked, aiPicks, originNames)
-            } else {
-                finishAll()
+        //早停: 已确认写法只剩一个源全部吻合——直接换源到该站, 保持当前阅读进度
+        if (picked.size <= 1) {
+            val winner = picked.firstOrNull()
+            if (winner == null) {
+                ctx.toastOnUi("没有源与已选写法吻合, 校对结束")
+                return
             }
+            val name = originNames[winner] ?: winner
+            //列表里找不到(分组过滤等)就按书名作者兜底构造, 保证一定能换
+            val searchBook = viewModel.findSearchBook(winner)
+                ?: SearchBook(
+                    bookUrl = "", origin = winner,
+                    name = viewModel.name, author = viewModel.author
+                )
+            ctx.toastOnUi("已锁定源「$name」, 正在换源…")
+            closeVariantDialog()
+            changeTo(searchBook)
+            return
+        }
+        //自适应选下一题: 在剩余题里挑最坏分组最小的(候选源被切得最匀), 次数最少锁定
+        val chosen = remaining.minWithOrNull(
+            compareBy(
+                { i ->
+                    val sizes = variants[i].writings
+                        .map { w -> w.origins.count { it in picked } }
+                        .filter { it > 0 }
+                    if (sizes.size <= 1) Int.MAX_VALUE else sizes.max()
+                },
+                { i -> -variants[i].writings.count { w -> w.origins.any { it in picked } } }
+            )
+        )
+        val chosenSizes = chosen?.let { i ->
+            variants[i].writings.map { w -> w.origins.count { it in picked } }.filter { it > 0 }
+        }
+        if (chosen == null || chosenSizes == null || chosenSizes.size <= 1) {
+            //剩下的题都区分不开候选源: 直接按已确认收尾
+            finishAll()
+            return
+        }
+        val index = chosen
+        val nextRemaining = remaining.filter { it != index }
+        val variant = variants[index]
+        val colors = listOf(
+            "#D32F2F", "#1565C0", "#2E7D32", "#E65100", "#6A1B9A", "#00838F"
+        )
+        fun color(i: Int) = Color.parseColor(colors[i % colors.size])
+
+        //彩色写法直接做成可点击 span, 点词即选; 点击色块本身还要可滚, 用 LinkMovementMethod(触摸点击优先)
+        val nextAfterConfirm = {
+            showVariantsDialog(variants, nextRemaining, allOrigins, confirmedCount + 1, picked, aiPicks, originNames)
         }
         val span = SpannableStringBuilder()
         span.append(variant.pre)
@@ -532,11 +546,7 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
             )
         )
         val nextSkip = {
-            if (index + 1 < variants.size) {
-                showVariantsDialog(variants, index + 1, allOrigins, confirmedCount, picked, aiPicks, originNames)
-            } else {
-                finishAll()
-            }
+            showVariantsDialog(variants, nextRemaining, allOrigins, confirmedCount, picked, aiPicks, originNames)
         }
         //行选项: 跳过 / 都不是正文全忽略 / 按当前选择停止并推荐最佳源
         fun actionRow(label: String, onClick: () -> Unit) {
@@ -592,35 +602,29 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
             ctx.toastOnUi("推荐源「$name」, 正在换源…")
             changeTo(searchBook)
         }
-        variantDialog = ctx.alert(
+        var selfDialog: androidx.appcompat.app.AlertDialog? = null
+        selfDialog = ctx.alert(
             "第${index + 1}/${variants.size}处(已确认${confirmedCount}处) 点击正确用字"
         ) {
             customView { container }
-            //关闭按钮: 最后一处为"完成"(推荐最佳源直接换源, 全窗口自动关闭), 其余为"关闭"
-            //按钮回调先置 null, 系统随后自动 dismiss 时 onDismiss 不再重复 toast
-            if (index + 1 >= variants.size) {
-                positiveButton("完成") {
-                    if (!isAdded) return@positiveButton
-                    variantDialog = null
-                    finishAll()
-                }
-            } else {
-                neutralButton("关闭") {
-                    if (!isAdded) return@neutralButton
-                    variantDialog = null
-                    if (confirmedCount > 0) {
+            neutralButton("完成") {
+                if (!isAdded) return@neutralButton
+                if (variantDialog === selfDialog) variantDialog = null
+                finishAll()
+            }
+            //用户手动关闭(点外部/返回) = 按已确认的终止
+            //旧弹窗的 onDismiss 是异步触发的, 可能在新弹窗已显示后才执行:
+            //只处理自己的引用, 否则会把新弹窗的 variantDialog 清成 null, 导致此后的弹窗关不掉而层层堆叠
+            onDismiss {
+                if (variantDialog === selfDialog) {
+                    if (isAdded && confirmedCount > 0) {
                         ctx.toastOnUi("已按${confirmedCount}处确认结果调整源排序")
                     }
+                    variantDialog = null
                 }
-            }
-            //用户手动关闭(点外部/返回) = 按已确认的终止; 程序关闭时 variantDialog 已置 null
-            onDismiss {
-                if (isAdded && variantDialog != null && confirmedCount > 0) {
-                    ctx.toastOnUi("已按${confirmedCount}处确认结果调整源排序")
-                }
-                variantDialog = null
             }
         }
+        variantDialog = selfDialog
     }
 
     /**
