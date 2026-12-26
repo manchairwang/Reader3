@@ -398,15 +398,21 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
         originNames: Map<String, String> = emptyMap()
     ) {
         closeVariantDialog()
-        //早停: 已确认写法只剩一个源全部吻合, 后续差异不用再问
+        //早停: 已确认写法只剩一个源全部吻合——直接换源到该站, 保持当前阅读进度
         if (picked.size <= 1) {
             val winner = picked.firstOrNull()
-            context?.toastOnUi(
-                if (winner != null) {
-                    val name = originNames[winner] ?: winner
-                    "已锁定源「$name」与已选写法全部吻合, 校对完成"
-                } else "没有源与已选写法吻合, 校对结束"
-            )
+            if (winner == null) {
+                context?.toastOnUi("没有源与已选写法吻合, 校对结束")
+                return
+            }
+            val name = originNames[winner] ?: winner
+            val searchBook = viewModel.findSearchBook(winner)
+            if (searchBook == null) {
+                context?.toastOnUi("已锁定源「$name」, 请在列表中点击该源完成换源")
+                return
+            }
+            context?.toastOnUi("已锁定源「$name」, 正在换源…")
+            changeTo(searchBook)
             return
         }
         if (index >= variants.size) {
@@ -514,11 +520,19 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
         }
         actionRow("跳过这一处, 看下一处") { nextSkip() }
         actionRow("这段不是正文(广告/声明), 忽略本处") { nextSkip() }
-        actionRow("停止选择, 按已确认的(${confirmedCount}处)推荐最佳源") {
-            ctx.toastOnUi(
-                if (confirmedCount > 0) "已按${confirmedCount}处确认结果调整源排序"
-                else "尚无确认, 排序未变"
-            )
+        actionRow("停止选择, 换到已确认吻合的最佳源") {
+            val best = viewModel.bestOrigin(picked)
+            val searchBook = best?.let { viewModel.findSearchBook(it) }
+            if (searchBook != null) {
+                val name = originNames[best] ?: best
+                ctx.toastOnUi("推荐源「$name」, 正在换源…")
+                changeTo(searchBook)
+            } else {
+                ctx.toastOnUi(
+                    if (confirmedCount > 0) "已按${confirmedCount}处确认结果调整源排序"
+                    else "尚无确认, 排序未变"
+                )
+            }
         }
         variantDialog = ctx.alert(
             "第${index + 1}/${variants.size}处(已确认${confirmedCount}处) 点击正确用字"

@@ -635,6 +635,16 @@ open class ChangeBookSourceViewModel(application: Application) : BaseViewModel(a
         return searchBooks.associate { it.origin to it.originName.ifBlank { it.origin } }
     }
 
+    /** 按 origin 找换源列表里的候选书(校对锁定后自动换源用) */
+    fun findSearchBook(origin: String): SearchBook? {
+        return searchBooks.firstOrNull { it.origin == origin }
+    }
+
+    /** picked 候选里质量分最高的源(校对"停止选择"推荐用); 空返回 null */
+    fun bestOrigin(picked: Collection<String>): String? {
+        return picked.maxByOrNull { SourceConfig.qualityScore(it) }
+    }
+
     // ===== 校对源文本: 各源同章正文比对, 用户选正确用字, 给源质量分 =====
     private val jaccardIgnore = "\\s".toRegex()
 
