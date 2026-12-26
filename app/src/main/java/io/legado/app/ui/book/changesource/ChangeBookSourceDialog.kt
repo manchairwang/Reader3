@@ -365,21 +365,39 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
         )
         fun color(i: Int) = Color.parseColor(colors[i % colors.size])
 
+        //彩色写法直接做成可点击 span, 点词即选; 点击色块本身还要可滚, 用 LinkMovementMethod(触摸点击优先)
+        val ctx = context ?: return
+        val nextAfterConfirm = {
+            if (index + 1 < variants.size) {
+                showVariantsDialog(variants, index + 1, allOrigins, confirmedCount + 1)
+            } else {
+                ctx.toastOnUi("全部确认完毕, 已按文本质量调整源排序")
+            }
+        }
         val span = SpannableStringBuilder()
         span.append(variant.pre)
         variant.writings.forEachIndexed { wi, w ->
             if (wi > 0) span.append("  ")
             val start = span.length
             span.append(if (w.text.isEmpty()) "(缺失)" else w.text)
+            val wOrigins = w.origins
             span.setSpan(
-                ForegroundColorSpan(color(wi)), start, span.length,
+                object : android.text.style.ClickableSpan() {
+                    override fun onClick(widget: View) {
+                        viewModel.adjustQuality(allOrigins, wOrigins)
+                        nextAfterConfirm()
+                    }
+
+                    override fun updateDrawState(ds: android.text.TextPaint) {
+                        ds.color = color(wi)
+                        ds.isUnderlineText = false
+                    }
+                }, start, span.length,
                 Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
             )
         }
         span.append(variant.post)
 
-        //句子限 6 行内部滚动, 选项做成整行点击块固定下方——长句不再把选项挤出屏幕
-        val ctx = context ?: return
         val dp = { v: Int -> (v * resources.displayMetrics.density).toInt() }
         val container = android.widget.LinearLayout(ctx).apply {
             orientation = android.widget.LinearLayout.VERTICAL
@@ -387,9 +405,9 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
         }
         val sentenceView = android.widget.TextView(ctx).apply {
             setText(span)
-            textSize = 16f
+            textSize = 17f
             maxLines = 6
-            movementMethod = android.text.method.ScrollingMovementMethod()
+            movementMethod = android.text.method.LinkMovementMethod()
             setPadding(0, 0, 0, dp(8))
         }
         container.addView(
@@ -398,39 +416,27 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             )
         )
-        val next: () -> Unit = {
-            if (index + 1 < variants.size) {
-                showVariantsDialog(variants, index + 1, allOrigins, confirmedCount + 1)
-            } else {
-                ctx.toastOnUi("全部确认完毕, 已按文本质量调整源排序")
+        //唯一选项: 这段差异不是正文
+        val row = android.widget.TextView(ctx).apply {
+            text = "这段不是正文(广告/声明), 忽略不记分"
+            textSize = 15f
+            setPadding(dp(12), dp(14), dp(12), dp(14))
+            background = getCompatDrawable(android.R.drawable.list_selector_background)
+            setOnClickListener {
+                if (index + 1 < variants.size) {
+                    showVariantsDialog(variants, index + 1, allOrigins, confirmedCount)
+                } else {
+                    ctx.toastOnUi("全部确认完毕")
+                }
             }
         }
-        fun optionRow(label: String, onClick: () -> Unit) {
-            val row = android.widget.TextView(ctx).apply {
-                text = label
-                textSize = 15f
-                setPadding(dp(12), dp(14), dp(12), dp(14))
-                background = getCompatDrawable(android.R.drawable.list_selector_background)
-                setOnClickListener { onClick() }
-            }
-            container.addView(
-                row,
-                android.widget.LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-                )
+        container.addView(
+            row,
+            android.widget.LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             )
-        }
-        variant.writings.forEach { w ->
-            optionRow(
-                (if (w.text.isEmpty()) "(缺失)" else w.text) +
-                    "  ← ${w.originNames.joinToString("、")}"
-            ) {
-                viewModel.adjustQuality(allOrigins, w.origins)
-                next()
-            }
-        }
-        optionRow("这段不是正文(广告/声明), 忽略不记分") { next() }
-        ctx.alert("第${index + 1}/${variants.size}处(已确认${confirmedCount}处) 点选正确用字") {
+        )
+        ctx.alert("第${index + 1}/${variants.size}处(已确认${confirmedCount}处) 点击正确用字") {
             customView { container }
             if (index + 1 < variants.size) {
                 neutralButton("跳过") {
