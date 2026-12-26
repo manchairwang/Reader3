@@ -385,8 +385,14 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
                 context?.toastOnUi("全部确认完毕, 已按文本质量调整源排序")
             }
         }
-        context?.alert("第${index + 1}/${variants.size}处不同(已确认${confirmedCount}处)") {
-            setMessage(span)
+        //彩色句子放标题区, 选项列表放正文区——setMessage 与 items 同用时列表会被长消息挤出可视区
+        val sentenceView = android.widget.TextView(context).apply {
+            setText(span)
+            setPadding(48, 32, 48, 16)
+            textSize = 16f
+        }
+        context?.alert("第${index + 1}/${variants.size}处(已确认${confirmedCount}处) 点选正确用字") {
+            customTitle { sentenceView }
             val optionList = variant.writings.map { w ->
                 (if (w.text.isEmpty()) "(缺失)" else w.text) +
                     "  ← ${w.originNames.joinToString("、")}"
