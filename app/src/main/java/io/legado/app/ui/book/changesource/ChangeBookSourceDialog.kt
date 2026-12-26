@@ -406,11 +406,12 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
                 return
             }
             val name = originNames[winner] ?: winner
+            //列表里找不到(分组过滤等)就按书名作者兜底构造, 保证一定能换
             val searchBook = viewModel.findSearchBook(winner)
-            if (searchBook == null) {
-                context?.toastOnUi("已锁定源「$name」, 请在列表中点击该源完成换源")
-                return
-            }
+                ?: SearchBook(
+                    bookUrl = "", origin = winner,
+                    name = viewModel.name, author = viewModel.author
+                )
             context?.toastOnUi("已锁定源「$name」, 正在换源…")
             changeTo(searchBook)
             return
