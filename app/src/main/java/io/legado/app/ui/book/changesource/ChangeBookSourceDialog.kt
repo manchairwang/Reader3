@@ -30,6 +30,7 @@ import io.legado.app.data.entities.BookSource
 import io.legado.app.data.entities.SearchBook
 import io.legado.app.databinding.DialogBookChangeSourceBinding
 import io.legado.app.help.config.AppConfig
+import io.legado.app.help.picgen.PicGenManager
 import io.legado.app.lib.dialogs.alert
 import io.legado.app.lib.theme.elevation
 import io.legado.app.lib.theme.getPrimaryTextColor
@@ -50,6 +51,7 @@ import io.legado.app.utils.startActivity
 import io.legado.app.utils.toastOnUi
 import io.legado.app.utils.transaction
 import io.legado.app.utils.viewbindingdelegate.viewBinding
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Dispatchers.IO
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.conflate
@@ -348,7 +350,22 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
                         )
                     }
                     val allOrigins = deduped.first().writings.flatMap { it.origins }.distinct()
-                    showVariantsDialog(deduped, 0, allOrigins, 0)
+                    val originNames = viewModel.originNames()
+                    //AI 预判: 后台逐处问 LLM 哪个写法通顺, 结果先到先用
+                    val aiPicks = java.util.concurrent.ConcurrentHashMap<Int, String?>()
+                    viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
+                        deduped.forEachIndexed { i, v ->
+                            val cands = v.writings.map { it.text }.filter { it.isNotEmpty() }
+                            val pick = PicGenManager.judgeWriting(
+                                v.pre + cands.joinToString(" / ") + v.post, cands
+                            )
+                            aiPicks[i] = pick
+                        }
+                    }
+                    showVariantsDialog(
+                        deduped, 0, allOrigins, 0,
+                        allOrigins.toMutableSet(), aiPicks, originNames
+                    )
                 }
             }, { msg ->
                 waitDialog.dismiss()
@@ -358,14 +375,29 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
 
     /**
      * 每次确认一处差异: 一句话 pre+彩色词+post, 各写法并排着色, 选正确或跳到下一处
+     * picked = 按已确认写法仍全部吻合的源集合; 收缩到 1 个即提前结束
      * 随时取消即按已确认的记分终止
      */
     private fun showVariantsDialog(
         variants: List<ChangeBookSourceViewModel.TextVariant>,
         index: Int,
         allOrigins: List<String>,
-        confirmedCount: Int
+        confirmedCount: Int,
+        picked: MutableSet<String>,
+        aiPicks: java.util.concurrent.ConcurrentHashMap<Int, String?>? = null,
+        originNames: Map<String, String> = emptyMap()
     ) {
+        //早停: 已确认写法只剩一个源全部吻合, 后续差异不用再问
+        if (picked.size <= 1) {
+            val winner = picked.firstOrNull()
+            context?.toastOnUi(
+                if (winner != null) {
+                    val name = originNames[winner] ?: winner
+                    "已锁定源「$name」与已选写法全部吻合, 校对完成"
+                } else "没有源与已选写法吻合, 校对结束"
+            )
+            return
+        }
         val variant = variants[index]
         val colors = listOf(
             "#D32F2F", "#1565C0", "#2E7D32", "#E65100", "#6A1B9A", "#00838F"
@@ -376,7 +408,7 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
         val ctx = context ?: return
         val nextAfterConfirm = {
             if (index + 1 < variants.size) {
-                showVariantsDialog(variants, index + 1, allOrigins, confirmedCount + 1)
+                showVariantsDialog(variants, index + 1, allOrigins, confirmedCount + 1, picked, aiPicks, originNames)
             } else {
                 ctx.toastOnUi("全部确认完毕, 已按文本质量调整源排序")
             }
@@ -392,6 +424,8 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
                 object : android.text.style.ClickableSpan() {
                     override fun onClick(widget: View) {
                         viewModel.adjustQuality(allOrigins, wOrigins)
+                        //收缩: 与已选写法全部吻合的源才留下
+                        picked.retainAll(wOrigins.toSet())
                         nextAfterConfirm()
                     }
 
@@ -425,7 +459,7 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
         )
         val nextSkip = {
             if (index + 1 < variants.size) {
-                showVariantsDialog(variants, index + 1, allOrigins, confirmedCount)
+                showVariantsDialog(variants, index + 1, allOrigins, confirmedCount, picked, aiPicks, originNames)
             } else {
                 ctx.toastOnUi("全部确认完毕")
             }
@@ -445,6 +479,18 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
                 )
             )
+        }
+        //AI 预判结果(有则显示): 接受=按 AI 选的写法记分并下一处; 也可不理它手点彩词
+        val aiPick = aiPicks?.get(index)
+        if (aiPick != null) {
+            val pickOrigins = variant.writings.firstOrNull { it.text == aiPick }?.origins
+            if (pickOrigins != null) {
+                actionRow("AI 判断「$aiPick」更通顺, 接受") {
+                    viewModel.adjustQuality(allOrigins, pickOrigins)
+                    picked.retainAll(pickOrigins.toSet())
+                    nextAfterConfirm()
+                }
+            }
         }
         actionRow("跳过这一处, 看下一处") { nextSkip() }
         actionRow("这些都不是正文(广告/声明), 全部忽略") {

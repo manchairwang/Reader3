@@ -623,6 +623,11 @@ open class ChangeBookSourceViewModel(application: Application) : BaseViewModel(a
         return SourceConfig.getBookScore(searchBook.origin, searchBook.name, searchBook.author)
     }
 
+    /** origin -> 源显示名(校对早停提示用) */
+    fun originNames(): Map<String, String> {
+        return searchBooks.associate { it.origin to it.originName.ifBlank { it.origin } }
+    }
+
     // ===== 校对源文本: 各源同章正文比对, 用户选正确用字, 给源质量分 =====
     private val jaccardIgnore = "\\s".toRegex()
 

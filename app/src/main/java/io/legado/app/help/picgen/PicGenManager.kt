@@ -2269,14 +2269,14 @@ object PicGenManager {
         return r
     }
 
-    private suspend fun chatRace(prompt: String): String? {
+    private suspend fun chatRace(prompt: String, raw: Boolean = false): String? {
         val tasks = ArrayList<suspend () -> String?>()
         //omni 网关（探活判定不可达的直接跳过，避免长超时等待）
         for (host in PicGenChannels.OMNI_HOSTS) {
             val chOn = if (host.name == "cat") PicGenConfig.channelOmniCat else PicGenConfig.channelOmniWin
             if (!chOn || !hostReachable(host)) continue
             for (combo in PicGenChannels.PREFERRED_CHAT_COMBOS) {
-                tasks.add { chatOnce(host.base, host.token, combo, prompt) }
+                tasks.add { chatOnce(host.base, host.token, combo, prompt, raw) }
             }
         }
         //agnes 文本模型（仅用户自定义 key；内网 win/cat 可达时不允许直连 agnes）
@@ -2287,7 +2287,7 @@ object PicGenManager {
                 val models = svcModels(site.key, site.base, tk)?.chat?.takeIf { it.isNotEmpty() }
                     ?: PicGenChannels.AGNES_CHAT_MODELS
                 for (m in models.take(3)) {
-                    tasks.add { chatOnce(site.base, tk, m, prompt) }
+                    tasks.add { chatOnce(site.base, tk, m, prompt, raw) }
                 }
             }
         }
@@ -2298,7 +2298,7 @@ object PicGenManager {
             val models = svcModels(site.key, site.base, tk)?.chat?.takeIf { it.isNotEmpty() }
                 ?: PicGenChannels.SENSENOVA_CHAT_MODELS
             for (m in models.take(3)) {
-                tasks.add { chatOnce(site.base, tk, m, prompt) }
+                tasks.add { chatOnce(site.base, tk, m, prompt, raw) }
             }
         }
         //Nvidia NIM 文本模型：用户 key × 发现/兜底模型
@@ -2307,7 +2307,7 @@ object PicGenManager {
             val models = svcModels(PicGenChannels.NIM_SITE.key, base, tk)?.chat?.takeIf { it.isNotEmpty() }
                 ?: PicGenChannels.NIM_CHAT_MODELS
             for (m in models.take(3)) {
-                tasks.add { chatOnce(base, tk, m, prompt) }
+                tasks.add { chatOnce(base, tk, m, prompt, raw) }
             }
         }
         if (tasks.isEmpty()) return null
@@ -2328,7 +2328,13 @@ object PicGenManager {
     @Volatile
     private var lastChatWinner: String? = null
 
-    private suspend fun chatOnce(base: String, token: String, model: String, prompt: String): String? {
+    private suspend fun chatOnce(
+        base: String,
+        token: String,
+        model: String,
+        prompt: String,
+        raw: Boolean = false
+    ): String? {
         val rkey = "chat:$base:$model"
         if (!routeAvailable(rkey)) return null
         val c = combo("chat", base, token)
@@ -2353,7 +2359,8 @@ object PicGenManager {
                 ?.let { runCatching { it.takeIf { c -> !c.isJsonNull }?.asString }.getOrNull() } ?: ""
             recordSuccess(rkey)
             comboSuccess(c)
-            return PromptBuilder.extractTags(text)
+            //raw 模式返回原文(校对判词用), 否则提取 tag
+            return if (raw) text else PromptBuilder.extractTags(text)
         } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException) throw e
             recordFailure(rkey)
@@ -2362,6 +2369,20 @@ object PicGenManager {
         } finally {
             if (System.currentTimeMillis() - t0 >= CHAT_TIMEOUT_MS) comboSlow(c)
         }
+    }
+
+    /**
+     * 文本校对智能判词(换源校对用): 问 LLM 哪个写法更通顺/正确。
+     * @return LLM 选中的写法原文; 判不了(渠道失败/输出不含任何候选)返回 null
+     */
+    suspend fun judgeWriting(sentence: String, candidates: List<String>): String? {
+        if (candidates.size < 2) return null
+        val prompt = "小说同一句话在不同网站用字不同。判断哪个写法正确通顺, 只输出该写法本身的文字, 不要解释。\n" +
+            "句子: $sentence\n" +
+            "候选: ${candidates.joinToString(" / ")}"
+        val raw = withTimeoutOrNull(CHAT_WAIT_MS * 2) { chatRace(prompt, raw = true) }
+            ?: return null
+        return candidates.firstOrNull { raw.contains(it) }
     }
 
     /**
