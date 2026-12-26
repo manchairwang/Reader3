@@ -503,6 +503,13 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
                 }, start, span.length,
                 Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
             )
+            //写法后括号标出持有该写法的站点数
+            val cntStart = span.length
+            span.append("(${w.origins.size}站)")
+            span.setSpan(
+                ForegroundColorSpan(color(wi)), cntStart, span.length,
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
         }
         span.append(variant.post)
 

@@ -14,6 +14,7 @@ import io.legado.app.base.adapter.ItemViewHolder
 import io.legado.app.data.entities.SearchBook
 import io.legado.app.databinding.ItemChangeSourceBinding
 import io.legado.app.help.config.AppConfig
+import io.legado.app.help.config.SourceConfig
 import io.legado.app.lib.dialogs.alert
 import io.legado.app.utils.getCompatColor
 import io.legado.app.utils.gone
@@ -55,7 +56,13 @@ class ChangeBookSourceAdapter(
     ) {
         binding.apply {
             if (payloads.isEmpty()) {
-                tvOrigin.text = item.originName
+                //源名后括号显示文本质量分(校对源文本累计的长期分)
+                val quality = SourceConfig.qualityScore(item.origin)
+                tvOrigin.text = if (quality != 0) {
+                    "${item.originName}($quality)"
+                } else {
+                    item.originName
+                }
                 tvAuthor.text = item.author
                 tvLast.text = item.getDisplayLastChapterTitle()
                 tvCurrentChapterWordCount.text = item.chapterWordCountText

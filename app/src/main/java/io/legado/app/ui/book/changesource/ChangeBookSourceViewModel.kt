@@ -697,8 +697,13 @@ open class ChangeBookSourceViewModel(application: Application) : BaseViewModel(a
         }
         refContent = contentProcessor.getContent(book, refChapter, refContent, false).toString()
         //候选源: 全部文本源都参与比对(排序好的先抓; 不再限前 8 个)
+        //被字数阈值屏蔽的源不参与(用户已判定其正文不合格, 比对无意义)
+        val minWordCount = AppConfig.changeSourceMinWordCount
         val candidates = searchBooks
-            .filter { it.origin != book.origin && it.type == BookType.text }
+            .filter {
+                it.origin != book.origin && it.type == BookType.text &&
+                    (minWordCount <= 0 || it.chapterWordCount >= minWordCount)
+            }
             .sortedWith(defaultComparator)
         if (candidates.isEmpty()) {
             onError("没有可比对的候选源")
