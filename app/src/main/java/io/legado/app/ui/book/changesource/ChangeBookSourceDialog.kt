@@ -1,6 +1,10 @@
 package io.legado.app.ui.book.changesource
 
+import android.graphics.Color
 import android.os.Bundle
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
 import android.view.Menu
 import android.view.MenuItem
 import android.view.View
@@ -332,7 +336,7 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
                 context?.toastOnUi("各源正文一致, 没有差异")
             } else {
                 val allOrigins = variants.first().writings.flatMap { it.origins }.distinct()
-                showVariantsDialog(variants, allOrigins)
+                showVariantsDialog(variants, 0, allOrigins, 0)
             }
         }, { msg ->
             waitDialog.dismiss()
@@ -341,45 +345,58 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
     }
 
     /**
-     * 所有差异一次列出: 每处一句话标【差异词】, 下方列出各写法+所属源, 点击选正确
+     * 每次确认一处差异: 一句话 pre+彩色词+post, 各写法并排着色, 选正确或跳到下一处
+     * 随时取消即按已确认的记分终止
      */
     private fun showVariantsDialog(
         variants: List<ChangeBookSourceViewModel.TextVariant>,
-        allOrigins: List<String>
-    ) {
-        val items = variants.map { v ->
-            buildString {
-                append(v.context)
-                append("\n")
-                v.writings.forEach { w ->
-                    append(if (w.text.isEmpty()) "(缺失)" else w.text)
-                    append("  ← ")
-                    append(w.originNames.joinToString("、"))
-                    append("\n")
-                }
-            }.trimEnd()
-        }
-        context?.alert("校对源文本: 共${variants.size}处不同, 点选要确认的用字") {
-            items(items) { _, which ->
-                showWritingDialog(variants[which], allOrigins, which)
-            }
-        }
-    }
-
-    private fun showWritingDialog(
-        variant: ChangeBookSourceViewModel.TextVariant,
+        index: Int,
         allOrigins: List<String>,
-        index: Int
+        confirmedCount: Int
     ) {
-        context?.alert(variant.context) {
+        val variant = variants[index]
+        val colors = listOf(
+            "#D32F2F", "#1565C0", "#2E7D32", "#E65100", "#6A1B9A", "#00838F"
+        )
+        fun color(i: Int) = Color.parseColor(colors[i % colors.size])
+
+        val span = SpannableStringBuilder()
+        span.append(variant.pre)
+        variant.writings.forEachIndexed { wi, w ->
+            if (wi > 0) span.append("  ")
+            val start = span.length
+            span.append(if (w.text.isEmpty()) "(缺失)" else w.text)
+            span.setSpan(
+                ForegroundColorSpan(color(wi)), start, span.length,
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+        }
+        span.append(variant.post)
+
+        context?.alert("第${index + 1}/${variants.size}处不同(已确认${confirmedCount}处)") {
+            setMessage(span)
             items(variant.writings.map { w ->
                 (if (w.text.isEmpty()) "(缺失)" else w.text) +
                     "  ← ${w.originNames.joinToString("、")}"
             }) { _, which ->
                 viewModel.adjustQuality(allOrigins, variant.writings[which].origins)
-                context?.toastOnUi("第${index + 1}处已记分")
+                if (index + 1 < variants.size) {
+                    showVariantsDialog(variants, index + 1, allOrigins, confirmedCount + 1)
+                } else {
+                    context?.toastOnUi("全部确认完毕, 已按文本质量调整源排序")
+                }
             }
-            cancelButton()
+            if (index + 1 < variants.size) {
+                neutralButton("跳过") {
+                    showVariantsDialog(variants, index + 1, allOrigins, confirmedCount)
+                }
+            }
+            //取消 = 按已确认的终止
+            onDismiss {
+                if (confirmedCount > 0) {
+                    context?.toastOnUi("已按${confirmedCount}处确认结果调整源排序")
+                }
+            }
         }
     }
 

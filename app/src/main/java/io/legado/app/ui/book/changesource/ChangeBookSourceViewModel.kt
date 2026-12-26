@@ -632,7 +632,7 @@ open class ChangeBookSourceViewModel(application: Application) : BaseViewModel(a
         val originNames: List<String>
     )
 
-    data class TextVariant(val context: String, val writings: List<VariantWriting>)
+    data class TextVariant(val pre: String, val post: String, val writings: List<VariantWriting>)
 
     /**
      * 拉取候选源当前章正文, 与当前源正文比对, 提取错别字规模差异
@@ -784,9 +784,19 @@ open class ChangeBookSourceViewModel(application: Application) : BaseViewModel(a
                 groups.getOrPut(text) { arrayListOf() }.add(origin)
             }
             if (groups.size < 2) continue
-            result.add(TextVariant(sentenceContext(ref, start, refLen), groups.map { (text, origins) ->
-                VariantWriting(text, origins, origins.map { nameByOrigin[it] ?: it })
-            }))
+            val sentence = sentenceContext(ref, start, refLen)
+            //前段=句首到差异前, 后段=差异后到句尾, 供着色拼接
+            val markStart = sentence.indexOf("【")
+            val markEnd = sentence.lastIndexOf("】")
+            result.add(
+                TextVariant(
+                    sentence.substring(0, markStart),
+                    sentence.substring(markEnd + 1),
+                    groups.map { (text, origins) ->
+                        VariantWriting(text, origins, origins.map { nameByOrigin[it] ?: it })
+                    }
+                )
+            )
             if (result.size >= maxVariants) break
         }
         return result
