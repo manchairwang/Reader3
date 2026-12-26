@@ -784,16 +784,27 @@ open class ChangeBookSourceViewModel(application: Application) : BaseViewModel(a
                 groups.getOrPut(text) { arrayListOf() }.add(origin)
             }
             if (groups.size < 2) continue
-            val s = (start - 12).coerceAtLeast(0)
-            val mid = (start + refLen).coerceAtMost(ref.length)
-            val e = (mid + 12).coerceAtMost(ref.length)
-            val context = ref.substring(s, start) + "【" + refText + "】" + ref.substring(mid, e)
-            result.add(TextVariant(context, groups.map { (text, origins) ->
+            result.add(TextVariant(sentenceContext(ref, start, refLen), groups.map { (text, origins) ->
                 VariantWriting(text, origins, origins.map { nameByOrigin[it] ?: it })
             }))
             if (result.size >= maxVariants) break
         }
         return result
+    }
+
+    /**
+     * 差异词所在的整句, 差异处用【】标出, 句子过长向两侧截断
+     */
+    private fun sentenceContext(ref: String, start: Int, len: Int): String {
+        val end = (start + len).coerceAtMost(ref.length)
+        var s = start
+        while (s > 0 && start - s < 30 && ref[s - 1] !in "。！？!?\n") s--
+        while (s < start && ref[s].isWhitespace()) s++
+        var e = end
+        while (e < ref.length && e - end < 30 && ref[e] !in "。！？!?\n") e++
+        if (e < ref.length && ref[e] in "。！？!?\n") e++
+        return ref.substring(s, start) + "【" + ref.substring(start, end) + "】" +
+            ref.substring(end, e)
     }
 
     /**

@@ -332,7 +332,7 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
                 context?.toastOnUi("各源正文一致, 没有差异")
             } else {
                 val allOrigins = variants.first().writings.flatMap { it.origins }.distinct()
-                showVariantDialog(variants, 0, allOrigins)
+                showVariantsDialog(variants, allOrigins)
             }
         }, { msg ->
             waitDialog.dismiss()
@@ -340,33 +340,46 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
         })
     }
 
-    private fun showVariantDialog(
+    /**
+     * 所有差异一次列出: 每处一句话标【差异词】, 下方列出各写法+所属源, 点击选正确
+     */
+    private fun showVariantsDialog(
         variants: List<ChangeBookSourceViewModel.TextVariant>,
-        index: Int,
         allOrigins: List<String>
     ) {
-        val variant = variants[index]
-        context?.alert("哪个用字正确？(${index + 1}/${variants.size})") {
-            setMessage(variant.context)
-            items(variant.writings.map { w ->
-                if (w.text.isEmpty()) "(缺失)" else w.text +
-                    "\n── ${w.originNames.joinToString("、")}"
-            }) { _, which ->
-                val correct = variant.writings[which].origins
-                viewModel.adjustQuality(allOrigins, correct)
-                if (index + 1 < variants.size) {
-                    showVariantDialog(variants, index + 1, allOrigins)
-                } else {
-                    context?.toastOnUi("校对完成, 已按文本质量调整源排序")
+        val items = variants.map { v ->
+            buildString {
+                append(v.context)
+                append("\n")
+                v.writings.forEach { w ->
+                    append(if (w.text.isEmpty()) "(缺失)" else w.text)
+                    append("  ← ")
+                    append(w.originNames.joinToString("、"))
+                    append("\n")
                 }
+            }.trimEnd()
+        }
+        context?.alert("校对源文本: 共${variants.size}处不同, 点选要确认的用字") {
+            items(items) { _, which ->
+                showWritingDialog(variants[which], allOrigins, which)
+            }
+        }
+    }
+
+    private fun showWritingDialog(
+        variant: ChangeBookSourceViewModel.TextVariant,
+        allOrigins: List<String>,
+        index: Int
+    ) {
+        context?.alert(variant.context) {
+            items(variant.writings.map { w ->
+                (if (w.text.isEmpty()) "(缺失)" else w.text) +
+                    "  ← ${w.originNames.joinToString("、")}"
+            }) { _, which ->
+                viewModel.adjustQuality(allOrigins, variant.writings[which].origins)
+                context?.toastOnUi("第${index + 1}处已记分")
             }
             cancelButton()
-            //还有下一题继续弹
-            if (index + 1 < variants.size) {
-                neutralButton("跳过") {
-                    showVariantDialog(variants, index + 1, allOrigins)
-                }
-            }
         }
     }
 
