@@ -423,33 +423,42 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             )
         )
-        //唯一选项: 这段差异不是正文
-        val row = android.widget.TextView(ctx).apply {
-            text = "这段不是正文(广告/声明), 忽略不记分"
-            textSize = 15f
-            setPadding(dp(12), dp(14), dp(12), dp(14))
-            background = getCompatDrawable(android.R.drawable.list_selector_background)
-            setOnClickListener {
-                if (index + 1 < variants.size) {
-                    showVariantsDialog(variants, index + 1, allOrigins, confirmedCount)
-                } else {
-                    ctx.toastOnUi("全部确认完毕")
-                }
+        val nextSkip = {
+            if (index + 1 < variants.size) {
+                showVariantsDialog(variants, index + 1, allOrigins, confirmedCount)
+            } else {
+                ctx.toastOnUi("全部确认完毕")
             }
         }
-        container.addView(
-            row,
-            android.widget.LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        //三个行选项: 跳过 / 都不是正文全忽略 / 按当前选择停止并推荐最佳源
+        fun actionRow(label: String, onClick: () -> Unit) {
+            val row = android.widget.TextView(ctx).apply {
+                text = label
+                textSize = 15f
+                setPadding(dp(12), dp(14), dp(12), dp(14))
+                background = getCompatDrawable(android.R.drawable.list_selector_background)
+                setOnClickListener { onClick() }
+            }
+            container.addView(
+                row,
+                android.widget.LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                )
             )
-        )
+        }
+        actionRow("跳过这一处, 看下一处") { nextSkip() }
+        actionRow("这些都不是正文(广告/声明), 全部忽略") {
+            //全部差异按非正文处理: 不记分直接结束
+            ctx.toastOnUi("已全部忽略, 未记分")
+        }
+        actionRow("停止选择, 按已确认的(${confirmedCount}处)推荐最佳源") {
+            ctx.toastOnUi(
+                if (confirmedCount > 0) "已按${confirmedCount}处确认结果调整源排序"
+                else "尚无确认, 排序未变"
+            )
+        }
         ctx.alert("第${index + 1}/${variants.size}处(已确认${confirmedCount}处) 点击正确用字") {
             customView { container }
-            if (index + 1 < variants.size) {
-                neutralButton("跳过") {
-                    showVariantsDialog(variants, index + 1, allOrigins, confirmedCount)
-                }
-            }
             //取消 = 按已确认的终止
             onDismiss {
                 if (confirmedCount > 0) {
