@@ -8,6 +8,7 @@ import io.legado.app.data.entities.BookSourcePart
 import io.legado.app.data.entities.SearchBook
 import io.legado.app.exception.NoStackTraceException
 import io.legado.app.help.config.AppConfig
+import io.legado.app.help.config.SourceConfig
 import io.legado.app.ui.book.search.SearchScope
 import io.legado.app.utils.getPrefBoolean
 import io.legado.app.utils.mapParallelSafe
@@ -170,8 +171,19 @@ class SearchModel(private val scope: CoroutineScope, private val callBack: CallB
                 }
             }
             coroutineContext.ensureActive()
-            equalData.sortByDescending { it.origins.size }
-            equalData.addAll(containsData.sortedByDescending { it.origins.size })
+            //同名书聚合条目按最佳源质量分排序(文本校对累计), 分同再按源数量
+            equalData.sortWith(
+                compareByDescending<SearchBook> {
+                    it.origins.maxOfOrNull { o -> SourceConfig.qualityScore(o) } ?: 0
+                }.thenByDescending { it.origins.size }
+            )
+            equalData.addAll(
+                containsData.sortedWith(
+                    compareByDescending<SearchBook> {
+                        it.origins.maxOfOrNull { o -> SourceConfig.qualityScore(o) } ?: 0
+                    }.thenByDescending { it.origins.size }
+                )
+            )
             if (!precision) {
                 equalData.addAll(otherData)
             }

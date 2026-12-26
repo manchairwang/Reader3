@@ -29,6 +29,11 @@
         app:showAsAction="never" />
 
     <item
+        android:id="@+id/menu_proofread"
+        android:title="@string/proofread_sources"
+        app:showAsAction="never" />
+
+    <item
         android:id="@+id/menu_check_author"
         android:title="@string/checkAuthor"
         android:checkable="true"

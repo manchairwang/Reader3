@@ -9,6 +9,7 @@ import io.legado.app.base.BaseViewModel
 import io.legado.app.constant.AppConst
 import io.legado.app.constant.AppLog
 import io.legado.app.constant.AppPattern
+import io.legado.app.constant.BookType
 import io.legado.app.data.appDb
 import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookChapter
@@ -35,6 +36,8 @@ import kotlinx.coroutines.Dispatchers.IO
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -56,6 +59,9 @@ import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import kotlin.math.min
+import org.apache.commons.text.diff.CommandVisitor
+import org.apache.commons.text.diff.EditScript
+import org.apache.commons.text.diff.StringsComparator
 
 @Suppress("MemberVisibilityCanBePrivate")
 open class ChangeBookSourceViewModel(application: Application) : BaseViewModel(application) {
@@ -84,6 +90,7 @@ open class ChangeBookSourceViewModel(application: Application) : BaseViewModel(a
     private val chapterNumRegex = "^\\[(\\d+)]".toRegex()
     private val comparatorBase by lazy {
         compareByDescending<SearchBook> { getBookScore(it) }
+            .thenByDescending { SourceConfig.qualityScore(it.origin) }
             .thenByDescending { SourceConfig.getSourceScore(it.origin) }
     }
     private val defaultComparator by lazy {
@@ -93,6 +100,7 @@ open class ChangeBookSourceViewModel(application: Application) : BaseViewModel(a
         //当前章字数多的排前面, 没取到字数(-1)的排后面; 同字数再按评分书源排序
         compareByDescending<SearchBook> { it.chapterWordCount }
             .thenByDescending { getBookScore(it) }
+            .thenByDescending { SourceConfig.qualityScore(it.origin) }
             .thenByDescending { SourceConfig.getSourceScore(it.origin) }
             .thenBy { it.originOrder }
     }
@@ -610,6 +618,191 @@ open class ChangeBookSourceViewModel(application: Application) : BaseViewModel(a
 
     fun getBookScore(searchBook: SearchBook): Int {
         return SourceConfig.getBookScore(searchBook.origin, searchBook.name, searchBook.author)
+    }
+
+    // ===== 校对源文本: 各源同章正文比对, 用户选正确用字, 给源质量分 =====
+    private val jaccardIgnore = "\\s".toRegex()
+
+    /**
+     * 一处文本差异: 前后文 + 各写法及持该写法的源列表
+     */
+    data class VariantWriting(
+        val text: String,
+        val origins: List<String>,
+        val originNames: List<String>
+    )
+
+    data class TextVariant(val context: String, val writings: List<VariantWriting>)
+
+    /**
+     * 拉取候选源当前章正文, 与当前源正文比对, 提取错别字规模差异
+     */
+    fun proofreadText(
+        onReady: (variants: List<TextVariant>) -> Unit,
+        onError: (msg: String) -> Unit
+    ) = execute {
+        val book = oldBook
+        if (book == null) {
+            onError("请从阅读页打开换源后再校对")
+            return@execute
+        }
+        val refChapter = appDb.bookChapterDao.getChapter(book.bookUrl, book.durChapterIndex)
+        if (refChapter == null) {
+            onError("未找到当前章节")
+            return@execute
+        }
+        //基准正文: 优先本地缓存, 没有则联网取当前源
+        var refContent = BookHelp.getContent(book, refChapter)
+        if (refContent == null) {
+            val source = appDb.bookSourceDao.getBookSource(book.origin)
+            if (source == null) {
+                onError("当前书源不存在")
+                return@execute
+            }
+            val nextUrl =
+                appDb.bookChapterDao.getChapter(book.bookUrl, book.durChapterIndex + 1)?.url
+            refContent = WebBook.getContentAwait(source, book, refChapter, nextUrl, false)
+        }
+        refContent = contentProcessor.getContent(book, refChapter, refContent, false).toString()
+        //候选源: 按当前排序取前 8 个文本源
+        val candidates = searchBooks
+            .filter { it.origin != book.origin && it.type == BookType.text }
+            .sortedWith(defaultComparator)
+            .take(8)
+        if (candidates.isEmpty()) {
+            onError("没有可比对的候选源")
+            return@execute
+        }
+        val nameByOrigin = HashMap<String, String>()
+        nameByOrigin[book.origin] = book.originName
+        val runsBySource = LinkedHashMap<String, List<Triple<Int, String, String>>>()
+        for (searchBook in candidates) {
+            try {
+                withTimeout(60000L) {
+                    val candBook = bookMap[searchBook.primaryStr()] ?: searchBook.toBook()
+                    val (toc, source) = getToc(candBook).getOrThrow()
+                    val idx = BookHelp.getDurChapter(book, toc)
+                    val chapter = toc[idx]
+                    val nextUrl = toc.getOrNull(idx + 1)?.url
+                    var content = WebBook.getContentAwait(source, candBook, chapter, nextUrl, false)
+                    content =
+                        contentProcessor.getContent(book, chapter, content, false).toString()
+                    runsBySource[searchBook.origin] = diffRuns(refContent, content)
+                    nameByOrigin[searchBook.origin] =
+                        searchBook.originName.ifBlank { searchBook.origin }
+                }
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                AppLog.put("校对取源失败 ${searchBook.originName}\n${t.localizedMessage}")
+            }
+        }
+        if (runsBySource.isEmpty()) {
+            onError("候选源正文均获取失败")
+            return@execute
+        }
+        val variants = mergeVariants(refContent, book.origin, runsBySource, nameByOrigin, 15)
+        withContext(Dispatchers.Main) { onReady(variants) }
+    }.onError {
+        onError(it.localizedMessage ?: "校对出错")
+    }
+
+    /**
+     * diff 两段文本, 返回差异段 (基准侧起始位置, 基准侧文本, 对照侧文本)
+     */
+    private fun diffRuns(ref: String, other: String): List<Triple<Int, String, String>> {
+        val runs = ArrayList<Triple<Int, String, String>>()
+        var refPos = 0
+        var runStart = -1
+        val refText = StringBuilder()
+        val otherText = StringBuilder()
+
+        fun flush() {
+            if (runStart >= 0) {
+                runs.add(Triple(runStart, refText.toString(), otherText.toString()))
+                runStart = -1
+                refText.setLength(0)
+                otherText.setLength(0)
+            }
+        }
+
+        val visitor = object : CommandVisitor<Char> {
+            override fun visitKeepCommand(obj: Char) {
+                flush()
+                refPos++
+            }
+
+            override fun visitDeleteCommand(obj: Char) {
+                if (runStart < 0) runStart = refPos
+                refText.append(obj)
+                refPos++
+            }
+
+            override fun visitInsertCommand(obj: Char) {
+                if (runStart < 0) runStart = refPos
+                otherText.append(obj)
+            }
+        }
+
+        val script: EditScript<Char> = StringsComparator(ref, other).script
+        script.visit(visitor)
+        flush()
+        return runs
+    }
+
+    /**
+     * 各源差异段按基准位置聚类(±2 内合并), 过滤出错别字规模差异, 组装成选择题
+     */
+    private fun mergeVariants(
+        ref: String,
+        refOrigin: String,
+        runsBySource: Map<String, List<Triple<Int, String, String>>>,
+        nameByOrigin: Map<String, String>,
+        maxVariants: Int
+    ): List<TextVariant> {
+        val starts = runsBySource.values.flatten().map { it.first }.distinct().sorted()
+        val clusters = ArrayList<MutableList<Int>>()
+        for (s in starts) {
+            val last = clusters.lastOrNull()
+            if (last != null && s - last.last() <= 2) last.add(s) else clusters.add(arrayListOf(s))
+        }
+        val result = ArrayList<TextVariant>()
+        for (cluster in clusters) {
+            val runList = runsBySource.values.flatten().filter { it.first in cluster }
+            //只看错别字规模的差异(两侧共 8 字内), 大段改写/广告不算
+            if (runList.none { it.second.length + it.third.length <= 8 }) continue
+            val start = cluster.first()
+            val refLen = runList.maxOf { it.second.length }.coerceAtLeast(1)
+            val refText = ref.substring(start, (start + refLen).coerceAtMost(ref.length))
+            val writingByOrigin = LinkedHashMap<String, String>()
+            writingByOrigin[refOrigin] = refText
+            for ((origin, runs) in runsBySource) {
+                writingByOrigin[origin] = runs.firstOrNull { it.first in cluster }?.third
+                    ?: refText
+            }
+            val groups = LinkedHashMap<String, MutableList<String>>()
+            writingByOrigin.forEach { (origin, text) ->
+                groups.getOrPut(text) { arrayListOf() }.add(origin)
+            }
+            if (groups.size < 2) continue
+            val s = (start - 12).coerceAtLeast(0)
+            val mid = (start + refLen).coerceAtMost(ref.length)
+            val e = (mid + 12).coerceAtMost(ref.length)
+            val context = ref.substring(s, start) + "【" + refText + "】" + ref.substring(mid, e)
+            result.add(TextVariant(context, groups.map { (text, origins) ->
+                VariantWriting(text, origins, origins.map { nameByOrigin[it] ?: it })
+            }))
+            if (result.size >= maxVariants) break
+        }
+        return result
+    }
+
+    /**
+     * 校对评分: 正确写法的源 +2, 其余参与源 -1
+     */
+    fun adjustQuality(allOrigins: List<String>, correctOrigins: List<String>) {
+        execute {
+            SourceConfig.qualityAdjust(allOrigins, correctOrigins.toSet())
+        }
     }
 
     private fun getChapterNum(wordCountText: String?): Int {

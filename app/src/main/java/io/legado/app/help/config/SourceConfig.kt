@@ -28,6 +28,22 @@ object SourceConfig {
         return sp.getInt(origin, 0)
     }
 
+    /**
+     * 文本质量分：换源时用户校对选出的正确/错误用字累计
+     */
+    fun qualityScore(origin: String): Int {
+        return sp.getInt("q_$origin", 0)
+    }
+
+    fun qualityAdjust(origins: List<String>, correctOrigins: Set<String>) {
+        sp.edit {
+            origins.forEach { origin ->
+                val delta = if (origin in correctOrigins) 2 else -1
+                putInt("q_$origin", (qualityScore(origin) + delta).coerceAtLeast(-50))
+            }
+        }
+    }
+
 
     fun removeSource(origin: String) {
         sp.all.keys.filter {

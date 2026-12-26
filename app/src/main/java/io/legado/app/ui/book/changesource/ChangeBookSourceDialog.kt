@@ -43,6 +43,7 @@ import io.legado.app.utils.getCompatDrawable
 import io.legado.app.utils.observeEvent
 import io.legado.app.utils.setLayout
 import io.legado.app.utils.startActivity
+import io.legado.app.utils.toastOnUi
 import io.legado.app.utils.transaction
 import io.legado.app.utils.viewbindingdelegate.viewBinding
 import kotlinx.coroutines.Dispatchers.IO
@@ -299,6 +300,7 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
             R.id.menu_source_manage -> startActivity<BookSourceActivity>()
             R.id.menu_close -> dismissAllowingStateLoss()
             R.id.menu_refresh_list -> viewModel.startRefreshList()
+            R.id.menu_proofread -> startProofread()
             else -> if (item?.groupId == R.id.source_group && !item.isChecked) {
                 item.isChecked = true
                 if (item.title.toString() == getString(R.string.all_source)) {
@@ -316,6 +318,56 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
             }
         }
         return false
+    }
+
+    /**
+     * 校对源文本: 逐个差异弹窗选正确用字, 正确源加分, 其余减分
+     */
+    private fun startProofread() {
+        waitDialog.setText("正在获取各源正文…")
+        waitDialog.show()
+        viewModel.proofreadText({ variants ->
+            waitDialog.dismiss()
+            if (variants.isEmpty()) {
+                context?.toastOnUi("各源正文一致, 没有差异")
+            } else {
+                val allOrigins = variants.first().writings.flatMap { it.origins }.distinct()
+                showVariantDialog(variants, 0, allOrigins)
+            }
+        }, { msg ->
+            waitDialog.dismiss()
+            context?.toastOnUi(msg)
+        })
+    }
+
+    private fun showVariantDialog(
+        variants: List<ChangeBookSourceViewModel.TextVariant>,
+        index: Int,
+        allOrigins: List<String>
+    ) {
+        val variant = variants[index]
+        context?.alert("哪个用字正确？(${index + 1}/${variants.size})") {
+            setMessage(variant.context)
+            items(variant.writings.map { w ->
+                if (w.text.isEmpty()) "(缺失)" else w.text +
+                    "\n── ${w.originNames.joinToString("、")}"
+            }) { _, which ->
+                val correct = variant.writings[which].origins
+                viewModel.adjustQuality(allOrigins, correct)
+                if (index + 1 < variants.size) {
+                    showVariantDialog(variants, index + 1, allOrigins)
+                } else {
+                    context?.toastOnUi("校对完成, 已按文本质量调整源排序")
+                }
+            }
+            cancelButton()
+            //还有下一题继续弹
+            if (index + 1 < variants.size) {
+                neutralButton("跳过") {
+                    showVariantDialog(variants, index + 1, allOrigins)
+                }
+            }
+        }
     }
 
     /**
