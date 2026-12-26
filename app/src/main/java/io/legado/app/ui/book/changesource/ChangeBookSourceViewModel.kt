@@ -54,6 +54,9 @@ import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.withTimeout
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
@@ -638,6 +641,7 @@ open class ChangeBookSourceViewModel(application: Application) : BaseViewModel(a
      * 拉取候选源当前章正文, 与当前源正文比对, 提取错别字规模差异
      */
     fun proofreadText(
+        onProgress: (done: Int, total: Int, name: String) -> Unit,
         onReady: (variants: List<TextVariant>) -> Unit,
         onError: (msg: String) -> Unit
     ) = execute {
@@ -661,7 +665,9 @@ open class ChangeBookSourceViewModel(application: Application) : BaseViewModel(a
             }
             val nextUrl =
                 appDb.bookChapterDao.getChapter(book.bookUrl, book.durChapterIndex + 1)?.url
-            refContent = WebBook.getContentAwait(source, book, refChapter, nextUrl, false)
+            refContent = withTimeout(30000L) {
+                WebBook.getContentAwait(source, book, refChapter, nextUrl, false)
+            }
         }
         refContent = contentProcessor.getContent(book, refChapter, refContent, false).toString()
         //候选源: 按当前排序取前 8 个文本源
@@ -676,25 +682,42 @@ open class ChangeBookSourceViewModel(application: Application) : BaseViewModel(a
         val nameByOrigin = HashMap<String, String>()
         nameByOrigin[book.origin] = book.originName
         val runsBySource = LinkedHashMap<String, List<Triple<Int, String, String>>>()
-        for (searchBook in candidates) {
-            try {
-                withTimeout(60000L) {
-                    val candBook = bookMap[searchBook.primaryStr()] ?: searchBook.toBook()
-                    val (toc, source) = getToc(candBook).getOrThrow()
-                    val idx = BookHelp.getDurChapter(book, toc)
-                    val chapter = toc[idx]
-                    val nextUrl = toc.getOrNull(idx + 1)?.url
-                    var content = WebBook.getContentAwait(source, candBook, chapter, nextUrl, false)
-                    content =
-                        contentProcessor.getContent(book, chapter, content, false).toString()
-                    runsBySource[searchBook.origin] = diffRuns(refContent, content)
-                    nameByOrigin[searchBook.origin] =
-                        searchBook.originName.ifBlank { searchBook.origin }
+        //并发抓候选源正文(信号量 4, 单源 20s 超时), 完成一个回调一个进度
+        val semaphore = Semaphore(4)
+        val done = java.util.concurrent.atomic.AtomicInteger()
+        val total = candidates.size
+        coroutineScope {
+            candidates.map { searchBook ->
+                launch {
+                    semaphore.withPermit {
+                        try {
+                            withTimeout(20000L) {
+                                val candBook = bookMap[searchBook.primaryStr()] ?: searchBook.toBook()
+                                val (toc, source) = getToc(candBook).getOrThrow()
+                                val idx = BookHelp.getDurChapter(book, toc)
+                                val chapter = toc[idx]
+                                val nextUrl = toc.getOrNull(idx + 1)?.url
+                                var content =
+                                    WebBook.getContentAwait(source, candBook, chapter, nextUrl, false)
+                                content = contentProcessor
+                                    .getContent(book, chapter, content, false).toString()
+                                synchronized(runsBySource) {
+                                    runsBySource[searchBook.origin] = diffRuns(refContent, content)
+                                }
+                                nameByOrigin[searchBook.origin] =
+                                    searchBook.originName.ifBlank { searchBook.origin }
+                            }
+                        } catch (t: Throwable) {
+                            if (t is CancellationException) throw t
+                            AppLog.put("校对取源失败 ${searchBook.originName}\n${t.localizedMessage}")
+                        }
+                        val d = done.incrementAndGet()
+                        withContext(Dispatchers.Main) {
+                            onProgress(d, total, searchBook.originName)
+                        }
+                    }
                 }
-            } catch (t: Throwable) {
-                if (t is CancellationException) throw t
-                AppLog.put("校对取源失败 ${searchBook.originName}\n${t.localizedMessage}")
-            }
+            }.joinAll()
         }
         if (runsBySource.isEmpty()) {
             onError("候选源正文均获取失败")

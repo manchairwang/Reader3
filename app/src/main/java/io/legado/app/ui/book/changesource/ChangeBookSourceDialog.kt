@@ -328,20 +328,25 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
      * 校对源文本: 逐个差异弹窗选正确用字, 正确源加分, 其余减分
      */
     private fun startProofread() {
-        waitDialog.setText("正在获取各源正文…")
+        viewModel.stopSearch()
+        waitDialog.setText("校对准备中…")
         waitDialog.show()
-        viewModel.proofreadText({ variants ->
-            waitDialog.dismiss()
-            if (variants.isEmpty()) {
-                context?.toastOnUi("各源正文一致, 没有差异")
-            } else {
-                val allOrigins = variants.first().writings.flatMap { it.origins }.distinct()
-                showVariantsDialog(variants, 0, allOrigins, 0)
-            }
-        }, { msg ->
-            waitDialog.dismiss()
-            context?.toastOnUi(msg)
-        })
+        viewModel.proofreadText(
+            { done, total, name ->
+                waitDialog.setText("正在比对源文本 $done/$total\n$name")
+            },
+            { variants ->
+                waitDialog.dismiss()
+                if (variants.isEmpty()) {
+                    context?.toastOnUi("各源正文一致, 没有差异")
+                } else {
+                    val allOrigins = variants.first().writings.flatMap { it.origins }.distinct()
+                    showVariantsDialog(variants, 0, allOrigins, 0)
+                }
+            }, { msg ->
+                waitDialog.dismiss()
+                context?.toastOnUi(msg)
+            })
     }
 
     /**
@@ -373,18 +378,25 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
         }
         span.append(variant.post)
 
+        val next: () -> Unit = {
+            if (index + 1 < variants.size) {
+                showVariantsDialog(variants, index + 1, allOrigins, confirmedCount + 1)
+            } else {
+                context?.toastOnUi("全部确认完毕, 已按文本质量调整源排序")
+            }
+        }
         context?.alert("第${index + 1}/${variants.size}处不同(已确认${confirmedCount}处)") {
             setMessage(span)
-            items(variant.writings.map { w ->
+            val optionList = variant.writings.map { w ->
                 (if (w.text.isEmpty()) "(缺失)" else w.text) +
                     "  ← ${w.originNames.joinToString("、")}"
-            }) { _, which ->
-                viewModel.adjustQuality(allOrigins, variant.writings[which].origins)
-                if (index + 1 < variants.size) {
-                    showVariantsDialog(variants, index + 1, allOrigins, confirmedCount + 1)
-                } else {
-                    context?.toastOnUi("全部确认完毕, 已按文本质量调整源排序")
+            } + listOf("这段不是正文(广告/声明), 忽略不记分")
+            items(optionList) { _, which ->
+                if (which < variant.writings.size) {
+                    viewModel.adjustQuality(allOrigins, variant.writings[which].origins)
                 }
+                //最后一项 = 非正文, 所有源都不记分
+                next()
             }
             if (index + 1 < variants.size) {
                 neutralButton("跳过") {
