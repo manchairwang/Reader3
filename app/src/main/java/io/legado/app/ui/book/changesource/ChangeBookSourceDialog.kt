@@ -378,32 +378,60 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
         }
         span.append(variant.post)
 
+        //句子限 6 行内部滚动, 选项做成整行点击块固定下方——长句不再把选项挤出屏幕
+        val ctx = context ?: return
+        val dp = { v: Int -> (v * resources.displayMetrics.density).toInt() }
+        val container = android.widget.LinearLayout(ctx).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(4))
+        }
+        val sentenceView = android.widget.TextView(ctx).apply {
+            setText(span)
+            textSize = 16f
+            maxLines = 6
+            movementMethod = android.text.method.ScrollingMovementMethod()
+            setPadding(0, 0, 0, dp(8))
+        }
+        container.addView(
+            sentenceView,
+            android.widget.LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
         val next: () -> Unit = {
             if (index + 1 < variants.size) {
                 showVariantsDialog(variants, index + 1, allOrigins, confirmedCount + 1)
             } else {
-                context?.toastOnUi("全部确认完毕, 已按文本质量调整源排序")
+                ctx.toastOnUi("全部确认完毕, 已按文本质量调整源排序")
             }
         }
-        //彩色句子放标题区, 选项列表放正文区——setMessage 与 items 同用时列表会被长消息挤出可视区
-        val sentenceView = android.widget.TextView(context).apply {
-            setText(span)
-            setPadding(48, 32, 48, 16)
-            textSize = 16f
+        fun optionRow(label: String, onClick: () -> Unit) {
+            val row = android.widget.TextView(ctx).apply {
+                text = label
+                textSize = 15f
+                setPadding(dp(12), dp(14), dp(12), dp(14))
+                background = getCompatDrawable(android.R.drawable.list_selector_background)
+                setOnClickListener { onClick() }
+            }
+            container.addView(
+                row,
+                android.widget.LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
         }
-        context?.alert("第${index + 1}/${variants.size}处(已确认${confirmedCount}处) 点选正确用字") {
-            customTitle { sentenceView }
-            val optionList = variant.writings.map { w ->
+        variant.writings.forEach { w ->
+            optionRow(
                 (if (w.text.isEmpty()) "(缺失)" else w.text) +
                     "  ← ${w.originNames.joinToString("、")}"
-            } + listOf("这段不是正文(广告/声明), 忽略不记分")
-            items(optionList) { _, which ->
-                if (which < variant.writings.size) {
-                    viewModel.adjustQuality(allOrigins, variant.writings[which].origins)
-                }
-                //最后一项 = 非正文, 所有源都不记分
+            ) {
+                viewModel.adjustQuality(allOrigins, w.origins)
                 next()
             }
+        }
+        optionRow("这段不是正文(广告/声明), 忽略不记分") { next() }
+        ctx.alert("第${index + 1}/${variants.size}处(已确认${confirmedCount}处) 点选正确用字") {
+            customView { container }
             if (index + 1 < variants.size) {
                 neutralButton("跳过") {
                     showVariantsDialog(variants, index + 1, allOrigins, confirmedCount)
@@ -412,7 +440,7 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
             //取消 = 按已确认的终止
             onDismiss {
                 if (confirmedCount > 0) {
-                    context?.toastOnUi("已按${confirmedCount}处确认结果调整源排序")
+                    ctx.toastOnUi("已按${confirmedCount}处确认结果调整源排序")
                 }
             }
         }
