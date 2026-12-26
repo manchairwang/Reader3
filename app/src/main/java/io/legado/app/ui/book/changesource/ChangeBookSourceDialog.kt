@@ -340,8 +340,15 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
                 if (variants.isEmpty()) {
                     context?.toastOnUi("各源正文一致, 没有差异")
                 } else {
-                    val allOrigins = variants.first().writings.flatMap { it.origins }.distinct()
-                    showVariantsDialog(variants, 0, allOrigins, 0)
+                    //写法组合完全相同的差异只问一次(如多处都是"涩/伞"二选一), 选择记分后同组全部生效
+                    val deduped = variants.distinctBy { v -> v.writings.joinToString("|") { it.text } }
+                    if (deduped.size < variants.size) {
+                        context?.toastOnUi(
+                            "已合并 ${variants.size - deduped.size} 处重复差异, 共${deduped.size}组待确认"
+                        )
+                    }
+                    val allOrigins = deduped.first().writings.flatMap { it.origins }.distinct()
+                    showVariantsDialog(deduped, 0, allOrigins, 0)
                 }
             }, { msg ->
                 waitDialog.dismiss()
