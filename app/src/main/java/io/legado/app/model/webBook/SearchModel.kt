@@ -66,6 +66,10 @@ class SearchModel(private val scope: CoroutineScope, private val callBack: CallB
                 callBack.onSearchCancel(NoStackTraceException("启用书源为空"))
                 return
             }
+            //文本质量分高的源先搜(校对累计的长期分, 好源先出结果)
+            bookSourceParts = bookSourceParts.sortedByDescending {
+                SourceConfig.qualityScore(it.bookSourceUrl)
+            }
             mSearchId = searchId
             searchPage = 1
             initSearchPool()

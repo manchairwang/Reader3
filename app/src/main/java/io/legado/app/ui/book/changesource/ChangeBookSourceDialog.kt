@@ -350,6 +350,7 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
             { variants ->
                 waitDialog.dismiss()
                 proofreading = false
+                if (!isAdded) return@proofreadText  //Fragment 已销毁(如换源完成)
                 if (variants.isEmpty()) {
                     context?.toastOnUi("各源正文一致, 没有差异")
                 } else {
@@ -384,7 +385,7 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
                 waitDialog.dismiss()
                 proofreading = false
                 //用户在等待框点取消: 不弹错误提示
-                if (coroutine?.isCancelled != true) context?.toastOnUi(msg)
+                if (isAdded && coroutine?.isCancelled != true) context?.toastOnUi(msg)
             })
         //等待期可取消, 不硬等几十秒
         waitDialog.setOnCancelListener {
@@ -451,13 +452,29 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
 
         //彩色写法直接做成可点击 span, 点词即选; 点击色块本身还要可滚, 用 LinkMovementMethod(触摸点击优先)
         val ctx = context ?: return
+        //全部答完的统一收尾: 推荐最佳源直接换源, 换源链路自己会关所有窗口并回阅读页
+        val finishAll = {
+            if (confirmedCount > 0 && picked.isNotEmpty()) {
+                val best = viewModel.bestOrigin(picked)!!
+                val searchBook = viewModel.findSearchBook(best)
+                    ?: SearchBook(
+                        bookUrl = "", origin = best,
+                        name = viewModel.name, author = viewModel.author
+                    )
+                val name = originNames[best] ?: best
+                ctx.toastOnUi("确认完毕, 推荐源「$name」, 正在换源…")
+                closeVariantDialog()
+                changeTo(searchBook)
+            } else {
+                closeVariantDialog()
+                ctx.toastOnUi("全部确认完毕, 已按文本质量调整源排序")
+            }
+        }
         val nextAfterConfirm = {
             if (index + 1 < variants.size) {
                 showVariantsDialog(variants, index + 1, allOrigins, confirmedCount + 1, picked, aiPicks, originNames)
             } else {
-                //最后一处答完: 关框收尾, 不再留一个关不掉的窗口
-                closeVariantDialog()
-                ctx.toastOnUi("全部确认完毕, 已按文本质量调整源排序")
+                finishAll()
             }
         }
         val span = SpannableStringBuilder()
@@ -470,6 +487,7 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
             span.setSpan(
                 object : android.text.style.ClickableSpan() {
                     override fun onClick(widget: View) {
+                        if (!isAdded) return
                         //先关本框防重复点击重复记分, 再记分进入下一处
                         closeVariantDialog()
                         viewModel.adjustQuality(allOrigins, wOrigins)
@@ -510,8 +528,7 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
             if (index + 1 < variants.size) {
                 showVariantsDialog(variants, index + 1, allOrigins, confirmedCount, picked, aiPicks, originNames)
             } else {
-                closeVariantDialog()
-                ctx.toastOnUi("全部确认完毕, 已按文本质量调整源排序")
+                finishAll()
             }
         }
         //行选项: 跳过 / 都不是正文全忽略 / 按当前选择停止并推荐最佳源
@@ -522,6 +539,8 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
                 setPadding(dp(12), dp(14), dp(12), dp(14))
                 background = getCompatDrawable(android.R.drawable.list_selector_background)
                 setOnClickListener {
+                    //换源 dismiss 与 onDestroy 之间有一帧弹窗仍可点, isAdded 变 false 早于 onDestroy
+                    if (!isAdded) return@setOnClickListener
                     closeVariantDialog()  //每个动作都先关本框, 再走各自流程
                     onClick()
                 }
@@ -570,15 +589,17 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
             "第${index + 1}/${variants.size}处(已确认${confirmedCount}处) 点击正确用字"
         ) {
             customView { container }
-            //关闭按钮: 最后一处为"完成", 其余为"关闭"(按已确认终止)
+            //关闭按钮: 最后一处为"完成"(推荐最佳源直接换源, 全窗口自动关闭), 其余为"关闭"
             //按钮回调先置 null, 系统随后自动 dismiss 时 onDismiss 不再重复 toast
             if (index + 1 >= variants.size) {
                 positiveButton("完成") {
+                    if (!isAdded) return@positiveButton
                     variantDialog = null
-                    ctx.toastOnUi("全部确认完毕, 已按文本质量调整源排序")
+                    finishAll()
                 }
             } else {
                 neutralButton("关闭") {
+                    if (!isAdded) return@neutralButton
                     variantDialog = null
                     if (confirmedCount > 0) {
                         ctx.toastOnUi("已按${confirmedCount}处确认结果调整源排序")
@@ -587,7 +608,7 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
             }
             //用户手动关闭(点外部/返回) = 按已确认的终止; 程序关闭时 variantDialog 已置 null
             onDismiss {
-                if (variantDialog != null && confirmedCount > 0) {
+                if (isAdded && variantDialog != null && confirmedCount > 0) {
                     ctx.toastOnUi("已按${confirmedCount}处确认结果调整源排序")
                 }
                 variantDialog = null

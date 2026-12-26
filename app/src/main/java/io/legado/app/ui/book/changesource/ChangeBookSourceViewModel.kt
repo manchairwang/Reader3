@@ -244,6 +244,8 @@ open class ChangeBookSourceViewModel(application: Application) : BaseViewModel(a
                     bookSourceParts.addAll(sources)
                 }
             }
+            //文本质量分高的源先搜(校对累计的长期分)
+            bookSourceParts.sortByDescending { SourceConfig.qualityScore(it.bookSourceUrl) }
             initSearchPool()
             search()
         }
@@ -415,6 +417,8 @@ open class ChangeBookSourceViewModel(application: Application) : BaseViewModel(a
                 searchBookList.addAll(searchBooks)
                 searchBooks.clear()
             }
+            //质量分高的源先刷新
+            searchBookList.sortByDescending { SourceConfig.qualityScore(it.origin) }
             searchCallback?.upAdapter()
             initSearchPool()
             refreshList()
@@ -692,11 +696,10 @@ open class ChangeBookSourceViewModel(application: Application) : BaseViewModel(a
             }
         }
         refContent = contentProcessor.getContent(book, refChapter, refContent, false).toString()
-        //候选源: 按当前排序取前 8 个文本源
+        //候选源: 全部文本源都参与比对(排序好的先抓; 不再限前 8 个)
         val candidates = searchBooks
             .filter { it.origin != book.origin && it.type == BookType.text }
             .sortedWith(defaultComparator)
-            .take(8)
         if (candidates.isEmpty()) {
             onError("没有可比对的候选源")
             return@execute
@@ -704,8 +707,8 @@ open class ChangeBookSourceViewModel(application: Application) : BaseViewModel(a
         val nameByOrigin = HashMap<String, String>()
         nameByOrigin[book.origin] = book.originName
         val runsBySource = LinkedHashMap<String, List<Triple<Int, String, String>>>()
-        //并发抓候选源正文(信号量 4, 单源 20s 超时), 完成一个回调一个进度
-        val semaphore = Semaphore(4)
+        //并发抓候选源正文(信号量 8, 单源 20s 超时), 完成一个回调一个进度
+        val semaphore = Semaphore(8)
         val done = java.util.concurrent.atomic.AtomicInteger()
         val total = candidates.size
         coroutineScope {
