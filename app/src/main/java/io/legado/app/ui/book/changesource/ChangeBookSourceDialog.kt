@@ -374,10 +374,19 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
             })
     }
 
+    // ===== 校对弹窗生命周期: 递归弹新框前必须关旧框, 否则残留弹窗堆叠+误触发onDismiss toast =====
+    private var variantDialog: androidx.appcompat.app.AlertDialog? = null
+
+    /** 程序性关闭当前校对弹窗(先置 null 使 onDismiss 不再当用户取消处理) */
+    private fun closeVariantDialog() {
+        val d = variantDialog
+        variantDialog = null
+        d?.dismiss()
+    }
+
     /**
      * 每次确认一处差异: 一句话 pre+彩色词+post, 各写法并排着色, 选正确或跳到下一处
      * picked = 按已确认写法仍全部吻合的源集合; 收缩到 1 个即提前结束
-     * 随时取消即按已确认的记分终止
      */
     private fun showVariantsDialog(
         variants: List<ChangeBookSourceViewModel.TextVariant>,
@@ -388,6 +397,7 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
         aiPicks: java.util.concurrent.ConcurrentHashMap<Int, String>? = null,
         originNames: Map<String, String> = emptyMap()
     ) {
+        closeVariantDialog()
         //早停: 已确认写法只剩一个源全部吻合, 后续差异不用再问
         if (picked.size <= 1) {
             val winner = picked.firstOrNull()
@@ -397,6 +407,10 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
                     "已锁定源「$name」与已选写法全部吻合, 校对完成"
                 } else "没有源与已选写法吻合, 校对结束"
             )
+            return
+        }
+        if (index >= variants.size) {
+            context?.toastOnUi("全部确认完毕, 已按文本质量调整源排序")
             return
         }
         val variant = variants[index]
@@ -424,6 +438,8 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
             span.setSpan(
                 object : android.text.style.ClickableSpan() {
                     override fun onClick(widget: View) {
+                        //先关本框防重复点击重复记分, 再记分进入下一处
+                        closeVariantDialog()
                         viewModel.adjustQuality(allOrigins, wOrigins)
                         //收缩: 与已选写法全部吻合的源才留下
                         picked.retainAll(wOrigins.toSet())
@@ -465,14 +481,17 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
                 ctx.toastOnUi("全部确认完毕")
             }
         }
-        //三个行选项: 跳过 / 都不是正文全忽略 / 按当前选择停止并推荐最佳源
+        //行选项: 跳过 / 都不是正文全忽略 / 按当前选择停止并推荐最佳源
         fun actionRow(label: String, onClick: () -> Unit) {
             val row = android.widget.TextView(ctx).apply {
                 text = label
                 textSize = 15f
                 setPadding(dp(12), dp(14), dp(12), dp(14))
                 background = getCompatDrawable(android.R.drawable.list_selector_background)
-                setOnClickListener { onClick() }
+                setOnClickListener {
+                    closeVariantDialog()  //每个动作都先关本框, 再走各自流程
+                    onClick()
+                }
             }
             container.addView(
                 row,
@@ -494,23 +513,23 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
             }
         }
         actionRow("跳过这一处, 看下一处") { nextSkip() }
-        actionRow("这些都不是正文(广告/声明), 全部忽略") {
-            //全部差异按非正文处理: 不记分直接结束
-            ctx.toastOnUi("已全部忽略, 未记分")
-        }
+        actionRow("这段不是正文(广告/声明), 忽略本处") { nextSkip() }
         actionRow("停止选择, 按已确认的(${confirmedCount}处)推荐最佳源") {
             ctx.toastOnUi(
                 if (confirmedCount > 0) "已按${confirmedCount}处确认结果调整源排序"
                 else "尚无确认, 排序未变"
             )
         }
-        ctx.alert("第${index + 1}/${variants.size}处(已确认${confirmedCount}处) 点击正确用字") {
+        variantDialog = ctx.alert(
+            "第${index + 1}/${variants.size}处(已确认${confirmedCount}处) 点击正确用字"
+        ) {
             customView { container }
-            //取消 = 按已确认的终止
+            //用户手动关闭(点外部/返回) = 按已确认的终止; 程序关闭时 variantDialog 已置 null
             onDismiss {
-                if (confirmedCount > 0) {
+                if (variantDialog != null && confirmedCount > 0) {
                     ctx.toastOnUi("已按${confirmedCount}处确认结果调整源排序")
                 }
+                variantDialog = null
             }
         }
     }
