@@ -571,9 +571,20 @@ object BookHelp {
         oldBook: Book,
         newChapterList: List<BookChapter>
     ): Int {
-        return oldBook.run {
-            getDurChapter(durChapterIndex, durChapterTitle, newChapterList, totalChapterNum)
+        //分卷项不是正文章节, 各站插入数量不同会让位置映射整体错位(章号标题对不上时尤其明显);
+        //过滤掉再匹配, 返回时换算回含卷目录的真实下标
+        val realList = newChapterList.filterNot { it.isVolume }
+        if (realList.size == newChapterList.size) {
+            return oldBook.run {
+                getDurChapter(durChapterIndex, durChapterTitle, newChapterList, totalChapterNum)
+            }
         }
+        val realIndex = oldBook.run {
+            getDurChapter(durChapterIndex, durChapterTitle, realList, totalChapterNum)
+        }
+        val target = realList[realIndex]
+        val realPos = newChapterList.indexOfFirst { it.url == target.url && it.title == target.title }
+        return if (realPos >= 0) realPos else realIndex
     }
 
     private val chapterNamePattern1 by lazy {
