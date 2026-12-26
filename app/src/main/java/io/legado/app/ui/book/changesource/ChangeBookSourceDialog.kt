@@ -394,20 +394,26 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
         }
     }
 
-    // ===== 校对弹窗生命周期: 递归弹新框前必须关旧框, 否则残留弹窗堆叠+误触发onDismiss toast =====
+    // ===== 校对弹窗: 全程只复用一个 AlertDialog, 每题换内容 =====
+    // (逐题关旧框弹新框在部分 ROM 上关不掉, 会层层堆叠; 单弹窗换内容彻底避免)
     private var variantDialog: androidx.appcompat.app.AlertDialog? = null
+    private var variantContainer: android.widget.LinearLayout? = null
+    private var variantFinishAction: (() -> Unit)? = null
+    private var variantConfirmedCount = 0
     private var aiPickJob: kotlinx.coroutines.Job? = null
 
-    /** 程序性关闭当前校对弹窗(先置 null 使 onDismiss 不再当用户取消处理) */
+    /** 关闭校对弹窗(置空标记后 dismiss, onDismiss 不再当用户取消处理) */
     private fun closeVariantDialog() {
         val d = variantDialog
         variantDialog = null
+        variantContainer = null
+        variantFinishAction = null
         d?.dismiss()
     }
 
     /**
      * 自适应出题: 每次从剩余差异里挑最能均分候选源的一题(最坏分组最小),
-     * 以最少题数锁定唯一源: picked = 与已确认写法仍全部吻合的源集合, remaining = 未问过的差异下标
+     * 以最少题数锁定唯一源。单弹窗复用: 每题只换标题与内容
      */
     private fun showVariantsDialog(
         variants: List<ChangeBookSourceViewModel.TextVariant>,
@@ -418,11 +424,10 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
         aiPicks: java.util.concurrent.ConcurrentHashMap<Int, String>? = null,
         originNames: Map<String, String> = emptyMap()
     ) {
-        closeVariantDialog()
-        //Fragment 已随换源成功 dismiss: 残留弹窗的点击直接吞掉, 防止 not attached 崩溃
         if (!isAdded) return
         val ctx = context ?: return
-        //全部答完/无题可问的统一收尾: 推荐最佳源直接换源, 换源链路自己会关所有窗口并回阅读页
+        variantConfirmedCount = confirmedCount
+        //收尾: 推荐最佳源直接换源, 换源链路自己会关所有窗口并回阅读页
         val finishAll = {
             if (confirmedCount > 0 && picked.isNotEmpty()) {
                 val best = viewModel.bestOrigin(picked)!!
@@ -444,6 +449,7 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
         if (picked.size <= 1) {
             val winner = picked.firstOrNull()
             if (winner == null) {
+                closeVariantDialog()
                 ctx.toastOnUi("没有源与已选写法吻合, 校对结束")
                 return
             }
@@ -459,7 +465,7 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
             changeTo(searchBook)
             return
         }
-        //自适应选下一题: 在剩余题里挑最坏分组最小的(候选源被切得最匀), 次数最少锁定
+        //自适应选题: 在剩余题里挑最坏分组最小的(候选源被切得最匀), 次数最少锁定
         val chosen = remaining.minWithOrNull(
             compareBy(
                 { i ->
@@ -487,10 +493,11 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
         )
         fun color(i: Int) = Color.parseColor(colors[i % colors.size])
 
-        //彩色写法直接做成可点击 span, 点词即选; 点击色块本身还要可滚, 用 LinkMovementMethod(触摸点击优先)
         val nextAfterConfirm = {
             showVariantsDialog(variants, nextRemaining, allOrigins, confirmedCount + 1, picked, aiPicks, originNames)
         }
+        //本题内容: 一句话 + 彩色可点写法(点词即选) + 写法后标站点数
+        val dp = { v: Int -> (v * resources.displayMetrics.density).toInt() }
         val span = SpannableStringBuilder()
         span.append(variant.pre)
         variant.writings.forEachIndexed { wi, w ->
@@ -502,8 +509,6 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
                 object : android.text.style.ClickableSpan() {
                     override fun onClick(widget: View) {
                         if (!isAdded) return
-                        //先关本框防重复点击重复记分, 再记分进入下一处
-                        closeVariantDialog()
                         viewModel.adjustQuality(allOrigins, wOrigins)
                         //收缩: 与已选写法全部吻合的源才留下
                         picked.retainAll(wOrigins.toSet())
@@ -517,7 +522,6 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
                 }, start, span.length,
                 Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
             )
-            //写法后括号标出持有该写法的站点数
             val cntStart = span.length
             span.append("(${w.origins.size}站)")
             span.setSpan(
@@ -526,12 +530,6 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
             )
         }
         span.append(variant.post)
-
-        val dp = { v: Int -> (v * resources.displayMetrics.density).toInt() }
-        val container = android.widget.LinearLayout(ctx).apply {
-            orientation = android.widget.LinearLayout.VERTICAL
-            setPadding(dp(20), dp(12), dp(20), dp(4))
-        }
         val sentenceView = android.widget.TextView(ctx).apply {
             setText(span)
             textSize = 17f
@@ -539,16 +537,56 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
             movementMethod = android.text.method.LinkMovementMethod()
             setPadding(0, 0, 0, dp(8))
         }
-        container.addView(
-            sentenceView,
-            android.widget.LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-        )
         val nextSkip = {
             showVariantsDialog(variants, nextRemaining, allOrigins, confirmedCount, picked, aiPicks, originNames)
         }
-        //行选项: 跳过 / 都不是正文全忽略 / 按当前选择停止并推荐最佳源
+
+        val title = "第${index + 1}/${variants.size}处(已确认${confirmedCount}处) 点击正确用字"
+        if (variantDialog?.isShowing == true && variantContainer != null) {
+            //复用同一弹窗: 换标题清空容器重挂句子, 不关不重建——彻底没有堆叠可能
+            val container = variantContainer!!
+            container.removeAllViews()
+            container.addView(
+                sentenceView,
+                android.widget.LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
+            variantDialog!!.setTitle(title)
+        } else {
+            closeVariantDialog()
+            val container = android.widget.LinearLayout(ctx).apply {
+                orientation = android.widget.LinearLayout.VERTICAL
+                setPadding(dp(20), dp(12), dp(20), dp(4))
+            }
+            container.addView(
+                sentenceView,
+                android.widget.LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
+            variantContainer = container
+            variantDialog = ctx.alert(title) {
+                customView { container }
+                neutralButton("完成") {
+                    if (!isAdded) return@neutralButton
+                    variantFinishAction?.invoke()
+                }
+                //用户手动关闭(点外部/返回) = 按已确认的终止
+                onDismiss {
+                    val wasActive = variantDialog != null
+                    variantDialog = null
+                    variantContainer = null
+                    variantFinishAction = null
+                    if (wasActive && isAdded && variantConfirmedCount > 0) {
+                        ctx.toastOnUi("已按${variantConfirmedCount}处确认结果调整源排序")
+                    }
+                }
+            }
+        }
+        //每题都更新收尾动作(捕获最新的已确认数与候选源)
+        variantFinishAction = finishAll
+        //行选项追加到当前容器末尾
         fun actionRow(label: String, onClick: () -> Unit) {
             val row = android.widget.TextView(ctx).apply {
                 text = label
@@ -556,13 +594,11 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
                 setPadding(dp(12), dp(14), dp(12), dp(14))
                 background = getCompatDrawable(android.R.drawable.list_selector_background)
                 setOnClickListener {
-                    //换源 dismiss 与 onDestroy 之间有一帧弹窗仍可点, isAdded 变 false 早于 onDestroy
                     if (!isAdded) return@setOnClickListener
-                    closeVariantDialog()  //每个动作都先关本框, 再走各自流程
                     onClick()
                 }
             }
-            container.addView(
+            variantContainer?.addView(
                 row,
                 android.widget.LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
@@ -600,31 +636,9 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
                 )
             val name = originNames[best] ?: best
             ctx.toastOnUi("推荐源「$name」, 正在换源…")
+            closeVariantDialog()
             changeTo(searchBook)
         }
-        var selfDialog: androidx.appcompat.app.AlertDialog? = null
-        selfDialog = ctx.alert(
-            "第${index + 1}/${variants.size}处(已确认${confirmedCount}处) 点击正确用字"
-        ) {
-            customView { container }
-            neutralButton("完成") {
-                if (!isAdded) return@neutralButton
-                if (variantDialog === selfDialog) variantDialog = null
-                finishAll()
-            }
-            //用户手动关闭(点外部/返回) = 按已确认的终止
-            //旧弹窗的 onDismiss 是异步触发的, 可能在新弹窗已显示后才执行:
-            //只处理自己的引用, 否则会把新弹窗的 variantDialog 清成 null, 导致此后的弹窗关不掉而层层堆叠
-            onDismiss {
-                if (variantDialog === selfDialog) {
-                    if (isAdded && confirmedCount > 0) {
-                        ctx.toastOnUi("已按${confirmedCount}处确认结果调整源排序")
-                    }
-                    variantDialog = null
-                }
-            }
-        }
-        variantDialog = selfDialog
     }
 
     /**
