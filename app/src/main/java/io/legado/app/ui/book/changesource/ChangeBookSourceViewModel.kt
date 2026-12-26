@@ -68,6 +68,13 @@ import org.apache.commons.text.diff.StringsComparator
 
 @Suppress("MemberVisibilityCanBePrivate")
 open class ChangeBookSourceViewModel(application: Application) : BaseViewModel(application) {
+    companion object {
+        //换源搜索并发数: 纯 IO 等网络, 高并发无内存代价; 上游默认 16 但被 MAX_THREAD=9 压制
+        private const val SEARCH_CONCURRENCY = 24
+        //单源搜索超时: 慢源快速丢弃, 不拖全场进度
+        private const val SEARCH_TIMEOUT_MS = 30_000L
+    }
+
     private val threadCount = AppConfig.threadCount
     private var searchPool: ExecutorCoroutineDispatcher? = null
     val searchStateData = MutableLiveData<Boolean>()
@@ -196,8 +203,8 @@ open class ChangeBookSourceViewModel(application: Application) : BaseViewModel(a
     }
 
     private fun initSearchPool() {
-        searchPool = Executors
-            .newFixedThreadPool(min(threadCount, AppConst.MAX_THREAD)).asCoroutineDispatcher()
+        //换源搜索是纯 IO 等网络, 不受全局 MAX_THREAD=9 限制: 24 路并发, 慢源 30s 丢弃
+        searchPool = Executors.newFixedThreadPool(SEARCH_CONCURRENCY).asCoroutineDispatcher()
     }
 
     fun refresh(): Boolean {
@@ -266,9 +273,9 @@ open class ChangeBookSourceViewModel(application: Application) : BaseViewModel(a
                 }
             }.onStart {
                 searchStateData.postValue(true)
-            }.mapParallel(threadCount) {
+            }.mapParallel(SEARCH_CONCURRENCY) {
                 try {
-                    withTimeout(60000L) {
+                    withTimeout(SEARCH_TIMEOUT_MS) {
                         search(it)
                     }
                 } catch (_: Throwable) {
@@ -422,9 +429,9 @@ open class ChangeBookSourceViewModel(application: Application) : BaseViewModel(a
                 }
             }.onStart {
                 searchStateData.postValue(true)
-            }.mapParallelSafe(threadCount) {
+            }.mapParallelSafe(SEARCH_CONCURRENCY) {
                 val source = appDb.bookSourceDao.getBookSource(it.origin)!!
-                withTimeout(60000L) {
+                withTimeout(SEARCH_TIMEOUT_MS) {
                     loadBookInfo(source, it.toBook())
                 }
             }.onCompletion {
