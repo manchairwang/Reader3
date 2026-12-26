@@ -352,14 +352,15 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
                     val allOrigins = deduped.first().writings.flatMap { it.origins }.distinct()
                     val originNames = viewModel.originNames()
                     //AI 预判: 后台逐处问 LLM 哪个写法通顺, 结果先到先用
-                    val aiPicks = java.util.concurrent.ConcurrentHashMap<Int, String?>()
+                    //注意 ConcurrentHashMap 不接受 null 值——判不了的处不放入即可
+                    val aiPicks = java.util.concurrent.ConcurrentHashMap<Int, String>()
                     viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
                         deduped.forEachIndexed { i, v ->
                             val cands = v.writings.map { it.text }.filter { it.isNotEmpty() }
                             val pick = PicGenManager.judgeWriting(
                                 v.pre + cands.joinToString(" / ") + v.post, cands
                             )
-                            aiPicks[i] = pick
+                            if (pick != null) aiPicks[i] = pick
                         }
                     }
                     showVariantsDialog(
@@ -384,7 +385,7 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
         allOrigins: List<String>,
         confirmedCount: Int,
         picked: MutableSet<String>,
-        aiPicks: java.util.concurrent.ConcurrentHashMap<Int, String?>? = null,
+        aiPicks: java.util.concurrent.ConcurrentHashMap<Int, String>? = null,
         originNames: Map<String, String> = emptyMap()
     ) {
         //早停: 已确认写法只剩一个源全部吻合, 后续差异不用再问
