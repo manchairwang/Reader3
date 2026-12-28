@@ -59,6 +59,7 @@ import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * 换源界面
@@ -371,10 +372,13 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
             { done, total, name ->
                 waitDialog.setText("正在比对源文本 $done/$total\n$name")
             },
-            { variants ->
+            { variants, failMsg ->
                 waitDialog.dismiss()
                 proofreading = false
                 if (!isAdded) return@proofreadText  //Fragment 已销毁(如换源完成)
+                if (failMsg.isNotEmpty()) {
+                    context?.toastOnUi(failMsg)
+                }
                 if (variants.isEmpty()) {
                     context?.toastOnUi("各源正文一致, 没有差异")
                 } else {
@@ -387,7 +391,7 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
                     }
                     val allOrigins = deduped.first().writings.flatMap { it.origins }.distinct()
                     val originNames = viewModel.originNames()
-                    //AI 预判: 后台逐处问 LLM 哪个写法通顺, 结果先到先用
+                    //AI 预判: 后台逐处问 LLM 哪个写法通顺, 每出一个结果刷新当前弹窗
                     //注意 ConcurrentHashMap 不接受 null 值——判不了的处不放入即可
                     val aiPicks = java.util.concurrent.ConcurrentHashMap<Int, String>()
                     aiPickJob?.cancel()  //上一轮没跑完的预判作废
@@ -397,7 +401,15 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
                             val pick = PicGenManager.judgeWriting(
                                 v.pre + cands.joinToString(" / ") + v.post, cands
                             )
-                            if (pick != null) aiPicks[i] = pick
+                            if (pick != null) {
+                                aiPicks[i] = pick
+                                //AI 结果到达: 主线程整题重渲染(AI 行从"判词中"变结果)
+                                withContext(Dispatchers.Main) {
+                                    if (aiPickJob?.isActive == true && isAdded) {
+                                        refreshAiRow()
+                                    }
+                                }
+                            }
                         }
                     }
                     showVariantsDialog(
@@ -425,6 +437,10 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
     private var variantFinishAction: (() -> Unit)? = null
     private var variantConfirmedCount = 0
     private var aiPickJob: kotlinx.coroutines.Job? = null
+    //当前题的 AI 行(判词中占位/结果), AI 结果到达时改文本即可, 不重建弹窗
+    private var aiRowView: android.widget.TextView? = null
+    //当前题的重渲染入口: AI 结果到达时整题重渲染(AI 行变结果行), picked/remaining 状态保持
+    private var reRenderCurrent: (() -> Unit)? = null
 
     /** 关闭校对弹窗(置空标记后 dismiss, onDismiss 不再当用户取消处理) */
     private fun closeVariantDialog() {
@@ -432,7 +448,14 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
         variantDialog = null
         variantContainer = null
         variantFinishAction = null
+        aiRowView = null
+        reRenderCurrent = null
         d?.dismiss()
+    }
+
+    /** AI 预判结果到达: 整题重渲染, 占位行变可点结果行(picked/remaining 状态不变) */
+    private fun refreshAiRow() {
+        reRenderCurrent?.invoke()
     }
 
     /**
@@ -489,7 +512,7 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
             changeTo(searchBook)
             return
         }
-        //自适应选题: 在剩余题里挑最坏分组最小的(候选源被切得最匀), 次数最少锁定
+        //自适应选题: 主序最坏分组最小(候选源被切得最匀, 次数最少锁定); 并列时差异短(错别字规模)的先出
         val chosen = remaining.minWithOrNull(
             compareBy(
                 { i ->
@@ -497,6 +520,9 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
                         .map { w -> w.origins.count { it in picked } }
                         .filter { it > 0 }
                     if (sizes.size <= 1) Int.MAX_VALUE else sizes.max()
+                },
+                { i ->
+                    variants[i].writings.maxOfOrNull { it.text.length } ?: 0
                 },
                 { i -> -variants[i].writings.count { w -> w.origins.any { it in picked } } }
             )
@@ -511,6 +537,10 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
         }
         val index = chosen
         val nextRemaining = remaining.filter { it != index }
+        //当前题重渲染入口(AI 结果到达时整题重挂, 状态不变)
+        reRenderCurrent = {
+            showVariantsDialog(variants, remaining, allOrigins, confirmedCount, picked, aiPicks, originNames)
+        }
         val variant = variants[index]
         val colors = listOf(
             "#D32F2F", "#1565C0", "#2E7D32", "#E65100", "#6A1B9A", "#00838F"
@@ -524,11 +554,33 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
         val dp = { v: Int -> (v * resources.displayMetrics.density).toInt() }
         val span = SpannableStringBuilder()
         span.append(variant.pre)
+        //墨水屏看不见颜色: 每个写法前加序号标记(①②③), 点序号也选
+        val numMarks = listOf("①", "②", "③", "④", "⑤", "⑥")
         variant.writings.forEachIndexed { wi, w ->
             if (wi > 0) span.append("  ")
+            val mark = numMarks[wi % numMarks.size]
+            val markStart = span.length
+            span.append(mark)
+            val wOrigins = w.origins
+            span.setSpan(
+                object : android.text.style.ClickableSpan() {
+                    override fun onClick(widget: View) {
+                        if (!isAdded) return
+                        viewModel.adjustQuality(allOrigins, wOrigins)
+                        picked.retainAll(wOrigins.toSet())
+                        nextAfterConfirm()
+                    }
+
+                    override fun updateDrawState(ds: android.text.TextPaint) {
+                        ds.color = color(wi)
+                        ds.isUnderlineText = false
+                        ds.isFakeBoldText = true
+                    }
+                }, markStart, span.length,
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
             val start = span.length
             span.append(if (w.text.isEmpty()) "(缺失)" else w.text)
-            val wOrigins = w.origins
             span.setSpan(
                 object : android.text.style.ClickableSpan() {
                     override fun onClick(widget: View) {
@@ -602,6 +654,8 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
                     variantDialog = null
                     variantContainer = null
                     variantFinishAction = null
+                    aiRowView = null
+                    reRenderCurrent = null
                     if (wasActive && isAdded && variantConfirmedCount > 0) {
                         ctx.toastOnUi("已按${variantConfirmedCount}处确认结果调整源排序")
                     }
@@ -610,8 +664,8 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
         }
         //每题都更新收尾动作(捕获最新的已确认数与候选源)
         variantFinishAction = finishAll
-        //行选项追加到当前容器末尾
-        fun actionRow(label: String, onClick: () -> Unit) {
+        //行选项(返回 TextView 供 AI 占位行捕获)
+        fun actionRow(label: String, onClick: () -> Unit): android.widget.TextView {
             val row = android.widget.TextView(ctx).apply {
                 text = label
                 textSize = 15f
@@ -628,8 +682,9 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
                 )
             )
+            return row
         }
-        //AI 预判结果(有则显示): 接受=按 AI 选的写法记分并下一处; 也可不理它手点彩词
+        //AI 预判行: 恒显示——判词中显示占位, 结果到达由 refreshAiRow 改文本
         val aiPick = aiPicks?.get(index)
         if (aiPick != null) {
             val pickOrigins = variant.writings.firstOrNull { it.text == aiPick }?.origins
@@ -640,6 +695,8 @@ class ChangeBookSourceDialog() : BaseDialogFragment(R.layout.dialog_book_change_
                     nextAfterConfirm()
                 }
             }
+        } else {
+            aiRowView = actionRow("AI 结合前后文判词中…(不可点)") {}
         }
         actionRow("跳过这一处, 看下一处") { nextSkip() }
         actionRow("这段不是正文(广告/声明), 忽略本处") { nextSkip() }

@@ -7,6 +7,7 @@ import io.legado.app.data.appDb
 import io.legado.app.data.entities.BookSourcePart
 import io.legado.app.data.entities.SearchBook
 import io.legado.app.exception.NoStackTraceException
+import io.legado.app.help.SearchScoreStore
 import io.legado.app.help.config.AppConfig
 import io.legado.app.help.config.SourceConfig
 import io.legado.app.ui.book.search.SearchScope
@@ -66,9 +67,14 @@ class SearchModel(private val scope: CoroutineScope, private val callBack: CallB
                 callBack.onSearchCancel(NoStackTraceException("启用书源为空"))
                 return
             }
-            //文本质量分高的源先搜(校对累计的长期分, 好源先出结果)
+            //发起顺序按综合优先级: 质量分(校对累计) > top100 检测分 > 响应快慢
             bookSourceParts = bookSourceParts.sortedByDescending {
-                SourceConfig.qualityScore(it.bookSourceUrl)
+                val q = SourceConfig.qualityScore(it.bookSourceUrl)
+                when {
+                    q != 0 -> q * 1000L
+                    else -> SearchScoreStore.score(it.bookSourceUrl) * 10 -
+                        (it.respondTime / 1000)
+                }
             }
             mSearchId = searchId
             searchPage = 1
@@ -109,6 +115,7 @@ class SearchModel(private val scope: CoroutineScope, private val callBack: CallB
                 appDb.searchBookDao.insert(*items.toTypedArray())
                 mergeItems(items, precision)
                 currentCoroutineContext().ensureActive()
+                maybePauseForCount()
                 callBack.onSearchSuccess(searchBooks)
             }.onCompletion {
                 if (it == null) callBack.onSearchFinish(searchBooks.isEmpty(), hasMore)
@@ -204,6 +211,37 @@ class SearchModel(private val scope: CoroutineScope, private val callBack: CallB
         workingState.value = true
     }
 
+    //搜到一定条数暂停询问: 首次 100 条问一次(继续/就用这些), 200 条封顶不再问直接搜完
+    private var pausedAt100 = false
+    private var pausedAt200 = false
+
+    private fun maybePauseForCount() {
+        val n = searchBooks.size
+        if (n >= 200) {
+            if (!pausedAt200) {
+                pausedAt200 = true
+                //超过 200: 不再问, 直接放开跑完
+                workingState.value = true
+            }
+            return
+        }
+        if (n >= 100 && !pausedAt100 && workingState.value) {
+            pausedAt100 = true
+            workingState.value = false
+            callBack.onSearchPauseAsk()
+        }
+    }
+
+    /** 用户答复暂停询问: accept=true 用当前结果收尾, false 继续搜索 */
+    fun answerPause(accept: Boolean) {
+        if (accept) {
+            close()
+            callBack.onSearchFinish(searchBooks.isEmpty(), false)
+        } else {
+            workingState.value = true
+        }
+    }
+
     fun cancelSearch() {
         close()
         callBack.onSearchCancel()
@@ -222,6 +260,8 @@ class SearchModel(private val scope: CoroutineScope, private val callBack: CallB
         fun onSearchSuccess(searchBooks: List<SearchBook>)
         fun onSearchFinish(isEmpty: Boolean, hasMore: Boolean)
         fun onSearchCancel(exception: Throwable? = null)
+        /** 搜到 100 条暂停询问: 用当前结果还是继续搜 */
+        fun onSearchPauseAsk()
     }
 
 }

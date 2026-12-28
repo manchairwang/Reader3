@@ -17,6 +17,7 @@ import io.legado.app.data.entities.BookSource
 import io.legado.app.data.entities.BookSourcePart
 import io.legado.app.data.entities.SearchBook
 import io.legado.app.exception.NoStackTraceException
+import io.legado.app.help.SearchScoreStore
 import io.legado.app.help.book.BookHelp
 import io.legado.app.help.book.ContentProcessor
 import io.legado.app.help.book.primaryStr
@@ -258,8 +259,15 @@ open class ChangeBookSourceViewModel(application: Application) : BaseViewModel(a
                     bookSourceParts.addAll(sources)
                 }
             }
-            //文本质量分高的源先搜(校对累计的长期分)
-            bookSourceParts.sortByDescending { SourceConfig.qualityScore(it.bookSourceUrl) }
+            //发起顺序按综合优先级: 质量分(校对累计) > top100 检测分 > 响应快慢
+            bookSourceParts.sortByDescending {
+                val q = SourceConfig.qualityScore(it.bookSourceUrl)
+                when {
+                    q != 0 -> q * 1000L
+                    else -> SearchScoreStore.score(it.bookSourceUrl) * 10 -
+                        (it.respondTime / 1000)
+                }
+            }
             initSearchPool()
             search()
         }
@@ -682,7 +690,7 @@ open class ChangeBookSourceViewModel(application: Application) : BaseViewModel(a
      */
     fun proofreadText(
         onProgress: (done: Int, total: Int, name: String) -> Unit,
-        onReady: (variants: List<TextVariant>) -> Unit,
+        onReady: (variants: List<TextVariant>, failMsg: String) -> Unit,
         onError: (msg: String) -> Unit
     ) = execute {
         val book = oldBook
@@ -726,34 +734,46 @@ open class ChangeBookSourceViewModel(application: Application) : BaseViewModel(a
         val nameByOrigin = HashMap<String, String>()
         nameByOrigin[book.origin] = book.originName
         val runsBySource = LinkedHashMap<String, List<Triple<Int, String, String>>>()
-        //并发抓候选源正文(信号量 8, 单源 20s 超时), 完成一个回调一个进度
+        val failedSources = ArrayList<String>()
+        //并发抓候选源正文(信号量 8, 单源 20s 超时), 完成一个回调一个进度; 失败重试一次
         val semaphore = Semaphore(8)
         val done = java.util.concurrent.atomic.AtomicInteger()
         val total = candidates.size
+        suspend fun fetchOne(searchBook: SearchBook): String {
+            val candBook = bookMap[searchBook.primaryStr()] ?: searchBook.toBook()
+            val (toc, source) = getToc(candBook).getOrThrow()
+            val idx = BookHelp.getDurChapter(book, toc)
+            val chapter = toc[idx]
+            val nextUrl = toc.getOrNull(idx + 1)?.url
+            val content = WebBook.getContentAwait(source, candBook, chapter, nextUrl, false)
+                ?: throw NoStackTraceException("正文为空")
+            return contentProcessor.getContent(book, chapter, content, false).toString()
+        }
         coroutineScope {
             candidates.map { searchBook ->
                 launch {
                     semaphore.withPermit {
                         try {
-                            withTimeout(20000L) {
-                                val candBook = bookMap[searchBook.primaryStr()] ?: searchBook.toBook()
-                                val (toc, source) = getToc(candBook).getOrThrow()
-                                val idx = BookHelp.getDurChapter(book, toc)
-                                val chapter = toc[idx]
-                                val nextUrl = toc.getOrNull(idx + 1)?.url
-                                var content =
-                                    WebBook.getContentAwait(source, candBook, chapter, nextUrl, false)
-                                content = contentProcessor
-                                    .getContent(book, chapter, content, false).toString()
-                                synchronized(runsBySource) {
-                                    runsBySource[searchBook.origin] = diffRuns(refContent, content)
-                                }
-                                nameByOrigin[searchBook.origin] =
-                                    searchBook.originName.ifBlank { searchBook.origin }
+                            val content = try {
+                                withTimeout(20000L) { fetchOne(searchBook) }
+                            } catch (t: Throwable) {
+                                if (t is CancellationException) throw t
+                                //网络抖动重试一次(立即重试, 不再等 20s)
+                                AppLog.put(
+                                    "校对取源重试 ${searchBook.originName}\n${t.localizedMessage}"
+                                )
+                                withTimeout(20000L) { fetchOne(searchBook) }
                             }
+                            synchronized(runsBySource) {
+                                runsBySource[searchBook.origin] =
+                                    diffRuns(refContent, content)
+                            }
+                            nameByOrigin[searchBook.origin] =
+                                searchBook.originName.ifBlank { searchBook.origin }
                         } catch (t: Throwable) {
                             if (t is CancellationException) throw t
                             AppLog.put("校对取源失败 ${searchBook.originName}\n${t.localizedMessage}")
+                            synchronized(failedSources) { failedSources.add(searchBook.originName) }
                         }
                         val d = done.incrementAndGet()
                         withContext(Dispatchers.Main) {
@@ -768,7 +788,10 @@ open class ChangeBookSourceViewModel(application: Application) : BaseViewModel(a
             return@execute
         }
         val variants = mergeVariants(refContent, book.origin, runsBySource, nameByOrigin, 15)
-        withContext(Dispatchers.Main) { onReady(variants) }
+        val failMsg = if (failedSources.isEmpty()) "" else
+            "(${failedSources.size}个源获取失败: ${failedSources.take(3).joinToString("、")}" +
+                if (failedSources.size > 3) "等)" else ")"
+        withContext(Dispatchers.Main) { onReady(variants, failMsg) }
     }.onError {
         onError(it.localizedMessage ?: "校对出错")
     }

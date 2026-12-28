@@ -432,6 +432,18 @@ class SearchActivity : VMBaseActivity<ActivityBookSearchBinding, SearchViewModel
         viewModel.upAdapterLiveData.observe(this) {
             adapter.notifyItemRangeChanged(0, adapter.itemCount, bundleOf(it to null))
         }
+        //搜到 100 条暂停: 问"就用这些还是继续搜"(200 条封顶不再问)
+        viewModel.pauseAskLiveData.observe(this) {
+            alert("已搜到 100 个结果") {
+                setMessage("优先搜索了质量高/网速快的站点。\n就用当前这些结果, 还是继续搜完所有站点？")
+                positiveButton("就用这些") {
+                    viewModel.answerPause(true)
+                }
+                negativeButton("继续搜索") {
+                    viewModel.answerPause(false)
+                }
+            }
+        }
         viewModel.searchFinishLiveData.observe(this) { isEmpty ->
             if (!isEmpty || viewModel.searchScope.isAll()) return@observe
             alert("搜索结果为空") {

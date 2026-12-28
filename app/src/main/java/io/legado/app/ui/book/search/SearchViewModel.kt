@@ -63,7 +63,21 @@ class SearchViewModel(application: Application) : BaseViewModel(application) {
             }
         }
 
+        override fun onSearchPauseAsk() {
+            pauseAskLiveData.postValue(true)
+        }
+
     })
+
+    /** 搜到 100 条暂停询问(用户答"就用这些"=true / "继续搜"=false) */
+    val pauseAskLiveData = MutableLiveData<Boolean>()
+
+    fun answerPause(accept: Boolean) {
+        searchModel.answerPause(accept)
+        if (accept) {
+            isSearchLiveData.postValue(false)
+        }
+    }
 
     init {
         execute {

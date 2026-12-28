@@ -94,4 +94,7 @@ class BookSearchWebSocket(handshakeRequest: NanoHTTPD.IHTTPSession) :
 
     override fun onSearchCancel(exception: Throwable?) = close(normalClosure, exception?.toString() ?: SEARCH_FINISH, false)
 
+    //WebSocket 搜索无暂停询问 UI: 默认继续搜
+    override fun onSearchPauseAsk() = Unit
+
 }
