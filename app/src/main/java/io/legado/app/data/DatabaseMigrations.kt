@@ -20,7 +20,7 @@ object DatabaseMigrations {
             migration_31_32, migration_32_33, migration_33_34, migration_34_35,
             migration_35_36, migration_36_37, migration_37_38, migration_38_39,
             migration_39_40, migration_40_41, migration_41_42, migration_42_43,
-            migration_75_76,
+            migration_75_76, migration_76_77,
         )
     }
 
@@ -28,6 +28,13 @@ object DatabaseMigrations {
     private val migration_75_76 = object : Migration(75, 76) {
         override fun migrate(db: SupportSQLiteDatabase) {
             db.execSQL("ALTER TABLE book_sources ADD COLUMN exploreKindChars TEXT")
+        }
+    }
+
+    /** 换源列表按目录章节数过滤缺当前章的源, 章节数存进 searchBooks */
+    private val migration_76_77 = object : Migration(76, 77) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL("ALTER TABLE searchBooks ADD COLUMN tocChapterCount INTEGER NOT NULL DEFAULT -1")
         }
     }
 

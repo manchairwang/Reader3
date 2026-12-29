@@ -51,7 +51,10 @@ data class SearchBook(
     @ColumnInfo(defaultValue = "-1")
     var chapterWordCount: Int = -1,
     @ColumnInfo(defaultValue = "-1")
-    var respondTime: Int = -1
+    var respondTime: Int = -1,
+    /** 目录章节总数(未加载目录为 -1), 换源列表过滤缺当前章的源用 */
+    @ColumnInfo(defaultValue = "-1")
+    var tocChapterCount: Int = -1
 ) : Parcelable, BaseBook, Comparable<SearchBook> {
 
     @Ignore

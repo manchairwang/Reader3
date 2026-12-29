@@ -91,6 +91,8 @@ open class ChangeBookSourceViewModel(application: Application) : BaseViewModel(a
     private var searchBookList = arrayListOf<SearchBook>()
     private val searchBooks = Collections.synchronizedList(arrayListOf<SearchBook>())
     private val tocMap = ConcurrentHashMap<String, List<BookChapter>>()
+    // primaryStr -> 已加载目录的章节总数, 过滤缺当前章的源用(超过 30000 章上限 tocMap 不缓存, 这里仍记)
+    private val tocChapterCountMap = ConcurrentHashMap<String, Int>()
     private val _changeSourceProgress = MutableStateFlow(0 to "")
     val changeSourceProgress = _changeSourceProgress.asStateFlow()
     private var tocMapChapterCount = 0
@@ -187,9 +189,13 @@ open class ChangeBookSourceViewModel(application: Application) : BaseViewModel(a
             //屏蔽字数过少/过多的源: 只过滤显示, 不重新搜索
             val minWordCount = AppConfig.changeSourceMinWordCount
             val maxWordCount = AppConfig.changeSourceMaxWordCount
+            //只留有当前阅读章节的源: 读书进度必须能无缝接上, 缺当前章的源没有意义
+            val minChapterCount = minChapterCountForFilter()
             val showBooks = searchBooks.filter {
-                (minWordCount <= 0 || it.chapterWordCount >= minWordCount) &&
-                    (maxWordCount <= 0 || it.chapterWordCount in 0 until maxWordCount)
+                ((minWordCount <= 0 || it.chapterWordCount >= minWordCount) &&
+                    (maxWordCount <= 0 || it.chapterWordCount in 0 until maxWordCount)) &&
+                    //章节数未知的源(详情页模式/旧数据)不隐藏, 已知且缺当前章的隐藏
+                    (filterChapterCount(it).let { c -> c < 0 || c >= minChapterCount })
             }
             showBooks.sortedWith(comparator)
             showBooks.sortedWith(comparator)
@@ -197,6 +203,29 @@ open class ChangeBookSourceViewModel(application: Application) : BaseViewModel(a
             AppLog.put("换源排序出错\n${it.localizedMessage}", it)
         }.getOrDefault(searchBooks)
     }.flowOn(IO)
+
+    /**
+     * 过滤阈值: 目标源目录章节数须达到的书内进度章号+1。
+     * 读书页打开且有当前章标题时启用; 无进度信息(书架/详情进入)返回 0 不过滤
+     */
+    private fun minChapterCountForFilter(): Int {
+        val book = oldBook
+        if (book == null || !fromReadBookActivity) return 0
+        if (book.durChapterTitle.isBlank()) return 0
+        //单章换源模式按传入的 chapterIndex 判断
+        val index = if (this is ChangeChapterSourceViewModel && this.chapterTitle.isNotBlank()) {
+            this.chapterIndex
+        } else {
+            book.durChapterIndex
+        }
+        return if (index < 0) 0 else index + 1
+    }
+
+    /** 源目录章节数: 优先实时缓存, 其次持久化字段, 都没有返回 -1(不过滤时当作不足) */
+    private fun filterChapterCount(searchBook: SearchBook): Int {
+        tocChapterCountMap[searchBook.primaryStr()]?.let { return it }
+        return searchBook.tocChapterCount
+    }
 
     override fun onCleared() {
         super.onCleared()
@@ -244,6 +273,7 @@ open class ChangeBookSourceViewModel(application: Application) : BaseViewModel(a
             searchCallback?.upAdapter()
             bookSourceParts.clear()
             tocMap.clear()
+            tocChapterCountMap.clear()
             bookMap.clear()
             tocMapChapterCount = 0
             _changeSourceProgress.value = 0 to ""
@@ -278,6 +308,7 @@ open class ChangeBookSourceViewModel(application: Application) : BaseViewModel(a
             stopSearch()
             bookSourceParts.clear()
             tocMap.clear()
+            tocChapterCountMap.clear()
             bookMap.clear()
             tocMapChapterCount = 0
             bookSourceParts.add(appDb.bookSourceDao.getBookSourcePart(origin)!!)
@@ -367,6 +398,7 @@ open class ChangeBookSourceViewModel(application: Application) : BaseViewModel(a
         }
         bookMap[book.primaryStr()] = book
         book.releaseHtmlData()
+        tocChapterCountMap[book.primaryStr()] = chapters.size
         if (AppConfig.changeSourceLoadWordCount) {
             loadBookWordCount(source, book, chapters)
         } else {
@@ -406,6 +438,7 @@ open class ChangeBookSourceViewModel(application: Application) : BaseViewModel(a
             chapterWordCountText = pair.second
             chapterWordCount = pair.first
             respondTime = (endTime - startTime).toInt()
+            tocChapterCount = chapters.size
         }
         searchCallback?.searchSuccess(searchBook)
     }
@@ -553,6 +586,7 @@ open class ChangeBookSourceViewModel(application: Application) : BaseViewModel(a
             }
             val result = getToc(book).getOrThrow()
             tocMap[book.primaryStr()] = result.first
+            tocChapterCountMap[book.primaryStr()] = result.first.size
             return@execute result
         }.onSuccess {
             onSuccess.invoke(it.first, it.second)
