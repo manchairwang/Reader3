@@ -211,7 +211,7 @@ open class ChangeBookSourceViewModel(application: Application) : BaseViewModel(a
     private fun minChapterCountForFilter(): Int {
         val book = oldBook
         if (book == null || !fromReadBookActivity) return 0
-        if (book.durChapterTitle.isBlank()) return 0
+        if (book.durChapterTitle.isNullOrBlank()) return 0
         //单章换源模式按传入的 chapterIndex 判断
         val index = if (this is ChangeChapterSourceViewModel && this.chapterTitle.isNotBlank()) {
             this.chapterIndex
