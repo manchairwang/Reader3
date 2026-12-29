@@ -60,6 +60,15 @@ class ExploreDistillActivity :
                 }
             }
         }
+        //栏目汇总进度: 首开逐源解析几十秒, 没反馈就是"一片空白"
+        lifecycleScope.launch {
+            HotTop100.kindsProgress.collect { p ->
+                binding.tvKindProgress.text = when {
+                    p == null -> ""
+                    else -> "正在汇总栏目 ${p.done}/${p.total}  ${p.current}"
+                }
+            }
+        }
     }
 
     private fun upKindChips(list: List<ExploreDistillViewModel.Kind>) {

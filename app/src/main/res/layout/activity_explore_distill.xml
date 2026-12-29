@@ -13,6 +13,18 @@
         android:layout_height="wrap_content"
         app:title="蒸馏100书站" />
 
+    <TextView
+        android:id="@+id/tv_kind_progress"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:paddingHorizontal="16dp"
+        android:paddingTop="2dp"
+        android:textSize="13sp"
+        android:textColor="?android:attr/textColorSecondary"
+        android:singleLine="true"
+        android:ellipsize="end"
+        tools:text="正在汇总栏目 12/100" />
+
     <com.google.android.flexbox.FlexboxLayout
         android:id="@+id/flex_kinds"
         android:layout_width="match_parent"

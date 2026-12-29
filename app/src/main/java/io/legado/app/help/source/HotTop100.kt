@@ -16,6 +16,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import splitties.init.appCtx
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
@@ -50,6 +51,11 @@ object HotTop100 {
     data class FetchProgress(val done: Int, val total: Int, val current: String)
 
     val progress = MutableStateFlow<FetchProgress?>(null)
+
+    /** 栏目汇总进度(选站后逐源解析栏目, 首开可能几十秒, 必须有反馈) */
+    data class KindsProgress(val done: Int, val total: Int, val current: String)
+
+    val kindsProgress = MutableStateFlow<KindsProgress?>(null)
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -100,18 +106,32 @@ object HotTop100 {
     data class KindCluster(val title: String, val sourceCount: Int)
 
     /**
-     * 各源栏目合并: 本地解析 exploreKinds()(有 ACache 缓存, 不额外打网络),
+     * 各源栏目合并: 本地解析 exploreKinds()(有 ACache 缓存, 不额外打网络)。
+     * 逐源串行要几十秒(有的源解析慢), 改成 8 路并行 + 进度上报。
      * 按 normKindTitle 分桶, 相似栏目并桶, 取出现站数最多的前 MAX_KINDS 个。
      */
     fun collectKinds(sources: List<BookSource>): List<KindCluster> {
         //sourceUrl -> 该源全部栏目标题(去重)
-        val sourceTitles = HashMap<String, Set<String>>()
-        sources.forEach { src ->
-            val kinds = runCatching { kotlinx.coroutines.runBlocking { src.exploreKinds() } }
-                .getOrDefault(emptyList())
-            sourceTitles[src.bookSourceUrl] =
-                kinds.map { it.title.orEmpty().trim() }.filter { it.isNotEmpty() }.toSet()
+        val sourceTitles = ConcurrentHashMap<String, Set<String>>()
+        val done = AtomicInteger()
+        val total = sources.size
+        kindsProgress.value = KindsProgress(0, total, "选站完成, 正在汇总栏目")
+        val queue = LinkedBlockingQueue(sources)
+        val threads = (1..8).map {
+            Thread {
+                while (true) {
+                    val src = queue.poll() ?: break
+                    val kinds = runCatching { kotlinx.coroutines.runBlocking { src.exploreKinds() } }
+                        .getOrDefault(emptyList())
+                    sourceTitles[src.bookSourceUrl] =
+                        kinds.map { it.title.orEmpty().trim() }.filter { it.isNotEmpty() }.toSet()
+                    val d = done.incrementAndGet()
+                    kindsProgress.value = KindsProgress(d, total, src.bookSourceName)
+                }
+            }.apply { isDaemon = true; start() }
         }
+        threads.forEach { it.join() }
+        kindsProgress.value = null
         //分桶: rep 是桶内出现次数最多的原文
         data class Bucket(val counts: HashMap<String, Int> = HashMap(), val sites: HashSet<String> = HashSet()) {
             val rep: String get() = counts.maxByOrNull { it.value }?.key.orEmpty()
