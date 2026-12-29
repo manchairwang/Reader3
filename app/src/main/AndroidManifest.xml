@@ -266,6 +266,10 @@
         <activity
             android:name=".ui.book.explore.ExploreShowActivity"
             android:launchMode="singleTop" />
+        <!-- 蒸馏100书站 -->
+        <activity
+            android:name=".ui.book.explore.ExploreDistillActivity"
+            android:launchMode="singleTop" />
         <!-- 订阅源调试 -->
         <activity
             android:name=".ui.rss.source.debug.RssSourceDebugActivity"

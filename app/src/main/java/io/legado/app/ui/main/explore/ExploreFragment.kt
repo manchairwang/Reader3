@@ -99,6 +99,8 @@ class ExploreFragment() : VMBaseFragment<ExploreViewModel>(R.layout.fragment_exp
             .setShowAsAction(MenuItem.SHOW_AS_ACTION_NEVER)
         menu.add(Menu.NONE, MENU_HOT, Menu.NONE, "热门书命中体检")
             .setShowAsAction(MenuItem.SHOW_AS_ACTION_NEVER)
+        menu.add(Menu.NONE, MENU_DISTILL, Menu.NONE, "蒸馏100书站")
+            .setShowAsAction(MenuItem.SHOW_AS_ACTION_NEVER)
         groupsMenu = menu.findItem(R.id.menu_group)?.subMenu
         upGroupsMenu()
     }
@@ -213,6 +215,10 @@ class ExploreFragment() : VMBaseFragment<ExploreViewModel>(R.layout.fragment_exp
             showHotHitProgress()
             return
         }
+        if (item.itemId == MENU_DISTILL) {
+            startActivity<io.legado.app.ui.book.explore.ExploreDistillActivity> { }
+            return
+        }
         if (item.groupId == R.id.menu_group_text) {
             searchView.setQuery("group:${item.title}", true)
         }
@@ -307,6 +313,7 @@ class ExploreFragment() : VMBaseFragment<ExploreViewModel>(R.layout.fragment_exp
     private companion object {
         const val MENU_AUDIT = 0x51F1
         const val MENU_HOT = 0x51F2
+        const val MENU_DISTILL = 0x51F3
     }
 
     override fun scrollTo(pos: Int) {
