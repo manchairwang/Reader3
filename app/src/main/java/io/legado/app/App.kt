@@ -71,6 +71,7 @@ class App : Application() {
     override fun onCreate() {
         super.onCreate()
         CrashHandler(this)
+        disableFinalizerWatchdog()
         if (isDebuggable) {
             ThreadUtils.setThreadAssertsDisabledForTesting(true)
         }
@@ -138,6 +139,28 @@ class App : Application() {
             applyDayNight(this)
         }
         oldConfig = Configuration(newConfig)
+    }
+
+    /**
+     * 关掉 libcore 的 FinalizerWatchdogDaemon: finalize() 超 10 秒就杀进程,
+     * 墨水屏弱机(ONYX NovaAir)在批量跑书源解析/搜索时 CPU/GC 打满, 看门狗误杀
+     * (TimeoutException: BinderInternal$GcWatcher.finalize() timed out)。
+     * 该守护线程只负责"卡死的 finalizer 上报", 关掉不影响功能, 是老设备社区通用 workaround。
+     */
+    private fun disableFinalizerWatchdog() {
+        //Android 11 (R) 起 Daemons 类已移除, 反射必然失败, 直接跳过
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) return
+        try {
+            val daemons = Class.forName("java.lang.Daemons")
+            val field = daemons.getDeclaredField("watchdogDaemon").apply { isAccessible = true }
+            val watchdog = field.get(null)
+            if (watchdog is Thread) {
+                watchdog.interrupt()
+                field.set(null, null)
+            }
+        } catch (e: Throwable) {
+            e.printStackTrace()
+        }
     }
 
     /**

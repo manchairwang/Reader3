@@ -33,8 +33,18 @@ object HotTop100 {
 
     const val MAX_SITES = 100
     private const val MAX_KINDS = 15
-    private const val WORKERS = 16
     private const val PER_SITE_TIMEOUT_MS = 20_000L
+
+    /** 墨水屏弱机(ONYX 等)CPU 弱, 重并发会把 GC/CPU 打满触发系统杀进程, 全面降档 */
+    private val IS_EINK = io.legado.app.help.config.AppConfig.isEInkMode
+
+    /** 汇总线程数: 普通机 8, 墨水屏 2 */
+    private const val COLLECT_WORKERS = 8
+    private const val COLLECT_WORKERS_EINK = 2
+
+    /** 抓取 worker 数: 普通机 16, 墨水屏 6 */
+    private const val FETCH_WORKERS = 16
+    private const val FETCH_WORKERS_EINK = 6
 
     /** 聚合书目条目: 同名书跨站去重后, 保留信息最全的一条, 统计出现站数 */
     data class AggBook(
@@ -117,7 +127,8 @@ object HotTop100 {
         val total = sources.size
         kindsProgress.value = KindsProgress(0, total, "选站完成, 正在汇总栏目")
         val queue = LinkedBlockingQueue(sources)
-        val threads = (1..8).map {
+        val workers = if (IS_EINK) COLLECT_WORKERS_EINK else COLLECT_WORKERS
+        val threads = (1..workers).map {
             Thread {
                 while (true) {
                     val src = queue.poll() ?: break
@@ -171,7 +182,8 @@ object HotTop100 {
         val observed = ArrayList<SearchBook>() // guarded by synchronized(observed)
         return scope.launch {
             val queue = LinkedBlockingQueue(sources)
-            val workers = (1..WORKERS).map {
+            val fetchWorkers = if (IS_EINK) FETCH_WORKERS_EINK else FETCH_WORKERS
+            val workers = (1..fetchWorkers).map {
                 async(Dispatchers.IO) {
                     while (isActive) {
                         val src = queue.poll() ?: break
