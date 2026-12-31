@@ -13,7 +13,9 @@ import io.legado.app.base.BaseDialogFragment
 import io.legado.app.help.picgen.PicGenChannels
 import io.legado.app.help.picgen.PicGenConfig
 import io.legado.app.help.picgen.PicGenManager
+import io.legado.app.ui.file.HandleFileContract
 import io.legado.app.utils.setLayout
+import io.legado.app.utils.toastOnUi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -27,6 +29,29 @@ import kotlinx.coroutines.withContext
  * 确定=保存关闭；取消=放弃关闭。检测会即时刷新模型发现缓存。
  */
 class AgnesKeysDialog : BaseDialogFragment(R.layout.dialog_agnes_keys) {
+
+    //导出 key + 模型检测信息到 JSON 文件
+    private val exportFile = registerForActivityResult(HandleFileContract()) {
+        context?.toastOnUi(R.string.export_success)
+    }
+    //从 JSON 文件导入 key + 模型检测信息
+    private val importFile = registerForActivityResult(HandleFileContract()) { result ->
+        val uri = result.uri ?: return@registerForActivityResult
+        val ctx = context ?: return@registerForActivityResult
+        viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
+            val msg = try {
+                val text = ctx.contentResolver.openInputStream(uri)
+                    ?.use { it.readBytes().toString(Charsets.UTF_8) }
+                if (text == null) "导入失败: 读不到文件" else PicGenManager.importKeyInfo(text)
+            } catch (t: Throwable) {
+                "导入失败: ${t.message}"
+            }
+            withContext(Dispatchers.Main) {
+                if (msg.startsWith("导入成功")) fillFields()
+                appendResult(msg, persist = false)
+            }
+        }
+    }
 
     override fun onStart() {
         super.onStart()
@@ -42,16 +67,13 @@ class AgnesKeysDialog : BaseDialogFragment(R.layout.dialog_agnes_keys) {
     }
 
     override fun onFragmentCreated(view: View, savedInstanceState: Bundle?) {
-        view.findViewById<EditText>(R.id.et_agnes_keys_cn)
-            .setText(PicGenConfig.agnesKeysCn)
-        view.findViewById<EditText>(R.id.et_agnes_keys_com)
-            .setText(PicGenConfig.agnesKeysCom)
-        view.findViewById<EditText>(R.id.et_sensenova_keys_cn)
-            .setText(PicGenConfig.sensenovaKeysCn)
-        view.findViewById<EditText>(R.id.et_sensenova_keys_com)
-            .setText(PicGenConfig.sensenovaKeysCom)
-        view.findViewById<EditText>(R.id.et_nim_keys)
-            .setText(PicGenConfig.nimKeys)
+        fillFields()
+        //上次检测结果回显(导入后也会更新)
+        val tvResult = view.findViewById<TextView>(R.id.tv_test_result)
+        if (PicGenConfig.keysLastTest.isNotBlank()) {
+            tvResult.visibility = View.VISIBLE
+            tvResult.text = PicGenConfig.keysLastTest
+        }
         view.findViewById<View>(R.id.tv_ok).setOnClickListener {
             //view 销毁前立即保存（onDismiss 时 view 已为 null，保存不会生效）
             save()
@@ -61,6 +83,42 @@ class AgnesKeysDialog : BaseDialogFragment(R.layout.dialog_agnes_keys) {
             dismissAllowingStateLoss()
         }
         view.findViewById<View>(R.id.tv_test).setOnClickListener { testAll() }
+        view.findViewById<View>(R.id.tv_export).setOnClickListener { exportInfo() }
+        view.findViewById<View>(R.id.tv_import).setOnClickListener {
+            importFile.launch {
+                mode = HandleFileContract.FILE
+                allowExtensions = arrayOf("json", "txt")
+            }
+        }
+    }
+
+    private fun fillFields() {
+        val v = view ?: return
+        v.findViewById<EditText>(R.id.et_agnes_keys_cn).setText(PicGenConfig.agnesKeysCn)
+        v.findViewById<EditText>(R.id.et_agnes_keys_com).setText(PicGenConfig.agnesKeysCom)
+        v.findViewById<EditText>(R.id.et_sensenova_keys_cn).setText(PicGenConfig.sensenovaKeysCn)
+        v.findViewById<EditText>(R.id.et_sensenova_keys_com).setText(PicGenConfig.sensenovaKeysCom)
+        v.findViewById<EditText>(R.id.et_nim_keys).setText(PicGenConfig.nimKeys)
+    }
+
+    private fun exportInfo() {
+        viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
+            val text = runCatching { PicGenManager.exportKeyInfo() }.getOrNull()
+            withContext(Dispatchers.Main) {
+                if (text == null) {
+                    appendResult("导出失败", persist = false)
+                } else {
+                    exportFile.launch {
+                        mode = HandleFileContract.EXPORT
+                        fileData = HandleFileContract.FileData(
+                            "picgen_keys_info.json",
+                            text,
+                            "application/json"
+                        )
+                    }
+                }
+            }
+        }
     }
 
     /** 把 5 个输入框内容写回配置 */
@@ -99,6 +157,7 @@ class AgnesKeysDialog : BaseDialogFragment(R.layout.dialog_agnes_keys) {
         val tvResult = view?.findViewById<TextView>(R.id.tv_test_result) ?: return
         tvResult.visibility = View.VISIBLE
         tvResult.text = ""
+        PicGenConfig.keysLastTest = ""
         tvBtn.text = getString(R.string.keys_testing)
         //siteKey -> 测试 token
         val targets = ArrayList<Pair<String, String>>()
@@ -146,9 +205,11 @@ class AgnesKeysDialog : BaseDialogFragment(R.layout.dialog_agnes_keys) {
         }
     }
 
-    private fun appendResult(msg: String) {
+    private fun appendResult(msg: String, persist: Boolean = true) {
         val tv = view?.findViewById<TextView>(R.id.tv_test_result) ?: return
+        tv.visibility = View.VISIBLE
         tv.append(msg + "\n")
+        if (persist) PicGenConfig.keysLastTest = tv.text.toString()
     }
 
     override fun onDismiss(dialog: DialogInterface) {

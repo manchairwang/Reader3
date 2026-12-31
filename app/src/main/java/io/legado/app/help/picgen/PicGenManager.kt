@@ -8,6 +8,7 @@ import com.google.gson.Gson
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import io.legado.app.R
 import io.legado.app.help.book.BookHelp
 import io.legado.app.data.appDb
 import io.legado.app.data.entities.Book
@@ -861,6 +862,110 @@ object PicGenManager {
     /** 用户多行 key 拆分 */
     private fun userKeys(text: String): List<String> =
         text.split('\n', ',').map { it.trim() }.filter { it.length > 8 }
+
+    /** 导出 AI key + 各站模型检测信息为 JSON 文本(key 管理对话框「导出」) */
+    fun exportKeyInfo(): String {
+        val root = JsonObject()
+        root.addProperty("app", "Reader3Pic")
+        root.addProperty("type", "picgenKeyInfo")
+        root.addProperty("exportedAt", System.currentTimeMillis())
+        // key 与其用途说明
+        val keys = JsonObject()
+        val keyDesc = JsonObject()
+        fun key(name: String, titleRes: Int, value: String) {
+            keys.addProperty(name, value)
+            keyDesc.addProperty(name, appCtx.getString(titleRes))
+        }
+        key("agnesCn", R.string.agnes_keys_cn_title, PicGenConfig.agnesKeysCn)
+        key("agnesCom", R.string.agnes_keys_com_title, PicGenConfig.agnesKeysCom)
+        key("sensenovaCn", R.string.sensenova_keys_cn_title, PicGenConfig.sensenovaKeysCn)
+        key("sensenovaCom", R.string.sensenova_keys_com_title, PicGenConfig.sensenovaKeysCom)
+        key("nim", R.string.nim_keys_title, PicGenConfig.nimKeys)
+        root.add("keys", keys)
+        root.add("keyDesc", keyDesc)
+        root.addProperty("lastTest", PicGenConfig.keysLastTest)
+        // 各站模型清单(文字/文生图) + 实测平均耗时(越小越好用)
+        val sites = JsonObject()
+        fun arr(list: List<String>): JsonArray = JsonArray().apply { list.forEach { add(it) } }
+        fun site(name: String, base: String, desc: String, chat: List<String>, image: List<String>) {
+            val svc = svcCache[name]
+            val o = JsonObject()
+            o.addProperty("base", base)
+            o.addProperty("desc", desc)
+            o.add("chatModels", arr(svc?.chat?.takeIf { it.isNotEmpty() } ?: chat))
+            o.add("imageModels", arr(svc?.image?.takeIf { it.isNotEmpty() } ?: image))
+            val avg = JsonObject()
+            var best: String? = null
+            var bestMs = Long.MAX_VALUE
+            modelTimes.forEach { (k, q) ->
+                if (k.startsWith("$base|")) {
+                    val ms = synchronized(q) { if (q.isEmpty()) 0L else q.sum() / q.size }
+                    if (ms > 0) {
+                        val m = k.substringAfter("|")
+                        avg.addProperty(m, ms)
+                        if (ms < bestMs) { bestMs = ms; best = m }
+                    }
+                }
+            }
+            if (best != null) {
+                o.addProperty("bestModel", best)
+                o.addProperty("bestMs", bestMs)
+            }
+            o.add("avgMs", avg)
+            sites.add(name, o)
+        }
+        for (s in PicGenChannels.AGNES_SITES)
+            site(s.key, s.base, "agnes-ai(内置key, 可加自定义key)",
+                PicGenChannels.AGNES_CHAT_MODELS, PicGenChannels.AGNES_IMAGE_MODELS[s.key].orEmpty())
+        for (s in PicGenChannels.SENSENOVA_SITES)
+            site(s.key, s.base, "SenseNova 日日新(自备key)",
+                PicGenChannels.SENSENOVA_CHAT_MODELS, emptyList())
+        site(PicGenChannels.NIM_SITE.key, PicGenChannels.NIM_SITE.base, "NVIDIA NIM(自备key)",
+            PicGenChannels.NIM_CHAT_MODELS, PicGenChannels.NIM_IMAGE_MODELS)
+        for (n in listOf("win", "cat"))
+            site(n, n, "omniroute 网关 $n",
+                PicGenChannels.PREFERRED_CHAT_COMBOS, PicGenChannels.OMNI_IMAGE_MODELS)
+        root.add("sites", sites)
+        // 原始耗时样本, 导入后可还原模型耗时统计
+        val stats = JsonObject()
+        modelTimes.forEach { (k, q) ->
+            val a = JsonArray()
+            synchronized(q) { q.forEach { a.add(it) } }
+            stats.add(k, a)
+        }
+        root.add("modelStats", stats)
+        return gson.toJson(root)
+    }
+
+    /** 导入 exportKeyInfo 导出的 JSON: 还原 5 组 key + 模型耗时样本 + 上次检测结果 */
+    fun importKeyInfo(text: String): String {
+        val root = parseJson(text)
+        val keys = root?.safeObj("keys")
+        if (root == null || keys == null) return "导入失败: 文件不是 key 导出文件"
+        fun str(o: JsonObject, n: String): String =
+            runCatching { o.get(n)?.takeIf { !it.isJsonNull }?.asString }.getOrNull() ?: ""
+        PicGenConfig.agnesKeysCn = str(keys, "agnesCn")
+        PicGenConfig.agnesKeysCom = str(keys, "agnesCom")
+        PicGenConfig.sensenovaKeysCn = str(keys, "sensenovaCn")
+        PicGenConfig.sensenovaKeysCom = str(keys, "sensenovaCom")
+        PicGenConfig.nimKeys = str(keys, "nim")
+        PicGenConfig.backupKeys()
+        var statN = 0
+        root.safeObj("modelStats")?.entrySet()?.forEach { (k, v) ->
+            val a = runCatching { v.asJsonArray }.getOrNull() ?: return@forEach
+            val q = modelTimes.getOrPut(k) { ArrayDeque(5) }
+            synchronized(q) {
+                q.clear()
+                a.forEach { e -> if (!e.isJsonNull) runCatching { q.addLast(e.asLong) } }
+                while (q.size > 5) q.removeFirst()
+            }
+            modelSampleAt[k] = 0L
+            statN++
+        }
+        if (statN > 0) saveStats()
+        str(root, "lastTest").takeIf { it.isNotBlank() }?.let { PicGenConfig.keysLastTest = it }
+        return "导入成功: key 已恢复" + if (statN > 0) " · 模型耗时统计${statN}项" else ""
+    }
 
     /** key 管理对话框检测：模型发现 + 摘要模型实测，返回结果描述 */
     suspend fun testService(siteKey: String, token: String): String {

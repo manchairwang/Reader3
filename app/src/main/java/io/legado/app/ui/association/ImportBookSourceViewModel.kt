@@ -122,6 +122,11 @@ class ImportBookSourceViewModel(app: Application) : BaseViewModel(app) {
                 }
             }
             SourceHelp.insertBookSource(*selectSource.toTypedArray())
+            //还原随书源导出的质量分/源评分
+            selectSource.forEach { s ->
+                s.qualityScore?.let { io.legado.app.help.config.SourceConfig.setQualityScore(s.bookSourceUrl, it) }
+                s.sourceScore?.let { io.legado.app.help.config.SourceConfig.setSourceScore(s.bookSourceUrl, it) }
+            }
             ContentProcessor.upReplaceRules()
         }.onFinally {
             finally.invoke()

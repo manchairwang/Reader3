@@ -161,6 +161,22 @@
             android:textColor="@color/accent"
             android:textStyle="bold" />
 
+        <TextView
+            android:id="@+id/tv_export"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:padding="12dp"
+            android:text="@string/keys_export"
+            android:textColor="@color/secondaryText" />
+
+        <TextView
+            android:id="@+id/tv_import"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:padding="12dp"
+            android:text="@string/keys_import"
+            android:textColor="@color/secondaryText" />
+
         <Space
             android:layout_width="0dp"
             android:layout_height="wrap_content"

@@ -99,6 +99,11 @@ by appCtx.getSharedPreferences("picgen", Context.MODE_PRIVATE) {
         get() = getString("picGenSensenovaKeysCom", null) ?: ""
         set(value) = putString("picGenSensenovaKeysCom", value)
 
+    //上次「检 测」回显文本：key 管理对话框导出时带上，导入后回显
+    var keysLastTest: String
+        get() = getString("picGenKeysLastTest", null) ?: ""
+        set(value) = putString("picGenKeysLastTest", value)
+
     //用户自定义 Nvidia NIM key：多行文本（每行一个 nvapi-…），加入摘要 LLM 与生图竞速
     var nimKeys: String
         get() = getString("picGenNimKeys", null) ?: ""

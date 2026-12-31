@@ -1262,6 +1262,8 @@
     <string name="nim_keys_example">例如（脱敏）：nvapi-zzzz…zzzz（每行一个）</string>
     <string name="keys_test">检 测</string>
     <string name="keys_testing">检测中…</string>
+    <string name="keys_export">导 出</string>
+    <string name="keys_import">导 入</string>
     <string name="pic_style_clear">清除风格</string>
     <string name="pic_style_ok">确 定</string>
     <string name="agnes_keys_cancel">取 消</string>

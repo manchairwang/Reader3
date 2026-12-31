@@ -35,6 +35,14 @@ object SourceConfig {
         return sp.getInt("q_$origin", 0)
     }
 
+    fun setQualityScore(origin: String, score: Int) {
+        sp.edit { putInt("q_$origin", score) }
+    }
+
+    fun setSourceScore(origin: String, score: Int) {
+        sp.edit { putInt(origin, score) }
+    }
+
     fun qualityAdjust(origins: List<String>, correctOrigins: Set<String>) {
         sp.edit {
             origins.forEach { origin ->

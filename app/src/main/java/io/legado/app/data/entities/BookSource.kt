@@ -4,6 +4,7 @@ import android.os.Parcelable
 import android.text.TextUtils
 import androidx.room.ColumnInfo
 import androidx.room.Entity
+import androidx.room.Ignore
 import androidx.room.Index
 import androidx.room.PrimaryKey
 import androidx.room.TypeConverter
@@ -19,6 +20,7 @@ import io.legado.app.data.entities.rule.TocRule
 import io.legado.app.utils.GSON
 import io.legado.app.utils.fromJsonObject
 import io.legado.app.utils.splitNotBlank
+import kotlinx.parcelize.IgnoredOnParcel
 import kotlinx.parcelize.Parcelize
 
 @Suppress("unused")
@@ -99,6 +101,15 @@ data class BookSource(
     // 段评规则
     var ruleReview: ReviewRule? = null
 ) : Parcelable, BaseSource {
+
+    // 站点测试信息(不入库, 仅随导出/导入的 JSON 走): 文本质量分 / 源评分
+    @Ignore
+    @IgnoredOnParcel
+    var qualityScore: Int? = null
+
+    @Ignore
+    @IgnoredOnParcel
+    var sourceScore: Int? = null
 
     override fun getTag(): String {
         return bookSourceName
