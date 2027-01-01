@@ -1264,6 +1264,8 @@
     <string name="keys_testing">检测中…</string>
     <string name="keys_export">导 出</string>
     <string name="keys_import">导 入</string>
+    <string name="stop_scan">停止扫描</string>
+    <string name="scan_stopped">已停止扫描，展示已扫到的 %1$d 条</string>
     <string name="pic_style_clear">清除风格</string>
     <string name="pic_style_ok">确 定</string>
     <string name="agnes_keys_cancel">取 消</string>

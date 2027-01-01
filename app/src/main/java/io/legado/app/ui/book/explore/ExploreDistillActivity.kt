@@ -15,6 +15,7 @@ import io.legado.app.help.source.HotTop100
 import io.legado.app.ui.book.info.BookInfoActivity
 import io.legado.app.utils.startActivity
 import io.legado.app.utils.viewbindingdelegate.viewBinding
+import androidx.core.view.isVisible
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
 
@@ -69,6 +70,38 @@ class ExploreDistillActivity :
                 }
             }
         }
+        //抓取进度条: 每源刷新; 取消后 HotTop100 会把 progress 清 null, 但已扫到的
+        //书目留在列表里直接可看
+        lifecycleScope.launch {
+            HotTop100.progress.collect { p ->
+                val bar = binding.llFetchBar
+                if (p == null) {
+                    //正常扫完: 收起进度条
+                    if (!viewModel.scanStopped) {
+                        bar.visibility = android.view.View.GONE
+                    }
+                } else {
+                    binding.pbFetch.isVisible = true
+                    binding.tvFetchStop.isVisible = true
+                    bar.visibility = android.view.View.VISIBLE
+                    binding.pbFetch.max = p.total
+                    binding.pbFetch.progress = p.done
+                    binding.tvFetchProgress.text = "${p.done}/${p.total}"
+                }
+            }
+        }
+        //停止扫描后的终态提示(展示已扫到的)
+        viewModel.fetchState.observe(this) { st ->
+            if (st != null && st.first == ExploreDistillViewModel.FETCH_DONE) {
+                binding.llFetchBar.visibility = android.view.View.VISIBLE
+                binding.tvFetchProgress.text = getString(
+                    R.string.scan_stopped, allBooks.size
+                )
+                binding.pbFetch.isVisible = false
+                binding.tvFetchStop.isVisible = false
+            }
+        }
+        binding.tvFetchStop.setOnClickListener { viewModel.stopScan() }
     }
 
     private fun upKindChips(list: List<ExploreDistillViewModel.Kind>) {

@@ -24,6 +24,16 @@ class ExploreDistillViewModel(application: Application) : BaseViewModel(applicat
     val kindsData = MutableLiveData<List<Kind>>()
     /** 聚合后的书目(含排序元数据) */
     val booksData = MutableLiveData<List<HotTop100.AggBook>>()
+    /** 抓取状态: null=未在扫, 否则 done/total; 用户点「停止扫描」后置 FINISHED */
+    val fetchState = MutableLiveData<Pair<Int, Int>?>()
+    /** 已停止(展示已扫到的), 再次点栏目时重置 */
+    var scanStopped = false
+        private set
+
+    companion object {
+        /** 已扫完全部源的标记值 */
+        const val FETCH_DONE = Int.MIN_VALUE
+    }
 
     var sources: List<BookSource> = emptyList()
         private set
@@ -63,14 +73,26 @@ class ExploreDistillViewModel(application: Application) : BaseViewModel(applicat
     fun selectKind(kind: Kind) {
         fetchJob?.cancel()
         booksData.postValue(emptyList())
+        scanStopped = false
         kindsData.value?.forEach { it.selected = it.title == kind.title }
         kindsData.postValue(kindsData.value)
         if (sources.isEmpty()) return
+        fetchState.postValue(0 to sources.size)
         fetchJob = execute {
             HotTop100.fetchKind(kind.title, sources) { agg ->
                 booksData.postValue(agg)
             }
-        }    }
+        }
+    }
+
+    /** 用户点「停止扫描」: 取消抓取任务, 保留已聚合到的书目直接展示 */
+    fun stopScan() {
+        fetchJob?.cancel()
+        scanStopped = true
+        //进度条换成"已停止"终态: Activity 据此把进度条替换为提示行
+        val last = HotTop100.progress.value
+        fetchState.postValue(FETCH_DONE to (last?.done ?: 0))
+    }
 
     fun isInBookShelf(name: String, author: String): Boolean {
         return if (author.isNotBlank()) {

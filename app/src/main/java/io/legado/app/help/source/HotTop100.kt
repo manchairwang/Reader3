@@ -207,6 +207,9 @@ object HotTop100 {
         }
     }
 
+    /** 当前抓取进度快照(供"停止扫描"时取最后值) */
+    fun currentProgress(): FetchProgress? = progress.value
+
     private fun step(
         done: AtomicInteger, total: Int, src: BookSource,
         observed: ArrayList<SearchBook>, onAggregated: (List<AggBook>) -> Unit,
