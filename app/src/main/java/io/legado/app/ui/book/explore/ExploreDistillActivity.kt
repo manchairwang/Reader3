@@ -87,12 +87,14 @@ class ExploreDistillActivity :
     private fun upBooks(list: List<HotTop100.AggBook>) {
         allBooks.clear()
         allBooks.addAll(list)
-        invalidateOptionsMenu()
+        //不 invalidateOptionsMenu: 抓取期间每 12 站推送一次, 频繁重建菜单会吃掉
+        //用户点击(表现"排序点一次就失效"); 菜单标题只在 onSortClick 里变化
         if (list.isEmpty()) {
             adapter.setItems(emptyList())
-        } else {
-            adapter.setItems(sortBooks(list).map { it.book })
+            return
         }
+        //用户点过排序后, 推送仍按用户选的方式排, 排序选择不被覆盖
+        adapter.setItems(sortBooks(list).map { it.book })
     }
 
     override fun onCompatCreateOptionsMenu(menu: Menu): Boolean {
@@ -119,7 +121,8 @@ class ExploreDistillActivity :
         when {
             sortMode != s -> { sortMode = s; sortDescending = true }
             sortDescending -> sortDescending = false
-            else -> sortMode = DistillSort.Comprehensive
+            //第三次点同维: 回综合默认态, 方向也要复位, 否则下一轮循环 ▼▲ 顺序错乱
+            else -> { sortMode = DistillSort.Comprehensive; sortDescending = true }
         }
         invalidateOptionsMenu()
         applySort()
