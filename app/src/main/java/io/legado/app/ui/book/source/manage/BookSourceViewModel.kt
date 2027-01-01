@@ -137,12 +137,10 @@ class BookSourceViewModel(application: Application) : BaseViewModel(application)
 
     private fun saveToFile(sources: List<BookSource>, success: (file: File) -> Unit) {
         execute {
-            //质量分/源评分不在书源表里, 导出时附带进 JSON(respondTime 等字段本身已在实体中)
+            //各测试功能的数据(质量分/源评分/搜索分/热门命中/栏目实测/测速连败)汇总进
+            //testStats 随 JSON 走; 网速 respondTime 等本身已在实体字段里
             sources.forEach { s ->
-                io.legado.app.help.config.SourceConfig.qualityScore(s.bookSourceUrl)
-                    .takeIf { it != 0 }?.let { s.qualityScore = it }
-                io.legado.app.help.config.SourceConfig.getSourceScore(s.bookSourceUrl)
-                    .takeIf { it != 0 }?.let { s.sourceScore = it }
+                s.testStats = io.legado.app.data.entities.BookSourceTestStatsHelp.collect(s.bookSourceUrl)
             }
             val path = "${context.filesDir}/shareBookSource.json"
             FileUtils.delete(path)

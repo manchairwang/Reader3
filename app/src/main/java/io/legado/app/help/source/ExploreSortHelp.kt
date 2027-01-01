@@ -186,6 +186,14 @@ object ExploreSortHelp {
             if (prefs.getInt(okKey(sourceUrl), 0) > 0 && suspect >= 2) {
                 editor.putBoolean(deadKey(kindUrl), true)
                 editor.remove(suspectKey(kindUrl))
+                //判死的栏目按源直记一份 url 表, 导出书源时随 testStats 带走
+                runCatching {
+                    val dk = "tk_dead_${sourceUrl.hashCode()}"
+                    val arr = com.google.gson.JsonParser.parseString(prefs.getString(dk, "[]"))
+                        .asJsonArray
+                    if (!arr.map { it.asString }.contains(kindUrl)) arr.add(kindUrl)
+                    editor.putString(dk, arr.toString())
+                }
             }
         }
         editor.apply()
@@ -203,6 +211,60 @@ object ExploreSortHelp {
 
     /** 标题 -> 维度 的导出表, 键按书源 */
     private fun titleMapKey(sourceUrl: String) = "tk_${sourceUrl.hashCode()}"
+
+    // ---- 导出/导入: 本机实测数据随书源 JSON 走 ----
+
+    /** 本机实测的标题->维度表(键与 recordKindTitle 相同), 供导出 */
+    fun exportTitleMap(sourceUrl: String): com.google.gson.JsonObject? {
+        val raw = prefs.getString(titleMapKey(sourceUrl), null) ?: return null
+        return runCatching {
+            com.google.gson.JsonParser.parseString(raw).asJsonObject
+        }.getOrNull()
+    }
+
+    /** 导入实测标题表(与书源自带的 exploreKindChars 合并: 只补不覆盖) */
+    @Synchronized
+    fun restoreTitleMap(sourceUrl: String, imported: com.google.gson.JsonObject) {
+        val tk = titleMapKey(sourceUrl)
+        val map = runCatching {
+            com.google.gson.JsonParser.parseString(prefs.getString(tk, "{}")).asJsonObject
+        }.getOrElse { com.google.gson.JsonObject() }
+        imported.entrySet().forEach { (k, v) ->
+            if (!map.has(k) && !v.isJsonNull) {
+                runCatching { map.addProperty(k, v.asString) }
+            }
+        }
+        prefs.edit().putString(tk, map.toString()).apply()
+        kindMapCache.remove(sourceUrl)
+    }
+
+    /** 站点维度并集(本机实测), 没测过返回 null */
+    fun siteChars(sourceUrl: String): String? =
+        prefs.getString(siteKey(sourceUrl), null)
+
+    fun restoreSiteChars(sourceUrl: String, chars: String?) {
+        if (chars.isNullOrBlank()) return
+        prefs.edit().putString(siteKey(sourceUrl), sane(chars)).apply()
+    }
+
+    /** 同站确认有书的栏目数 */
+    fun okCount(sourceUrl: String): Int = prefs.getInt(okKey(sourceUrl), 0)
+
+    fun restoreOkCount(sourceUrl: String, count: Int) {
+        if (count <= 0) return
+        prefs.edit().putInt(okKey(sourceUrl), count).apply()
+    }
+
+    /** 判死的栏目 url 列表: 判死时按源直记(见 recordKindResult), 导出走这张表 */
+    fun deadKindUrls(sourceUrl: String): List<String> = runCatching {
+        com.google.gson.JsonParser.parseString(prefs.getString("tk_dead_${sourceUrl.hashCode()}", "[]"))
+            .asJsonArray.map { it.asString }
+    }.getOrElse { emptyList() }
+
+    fun restoreDeadKindUrls(urls: List<String>) {
+        if (urls.isEmpty()) return
+        prefs.edit().apply { urls.forEach { putBoolean(deadKey(it), true) } }
+    }
 
     private fun sampleKey(sourceUrl: String) = "b_${sourceUrl.hashCode()}"
 

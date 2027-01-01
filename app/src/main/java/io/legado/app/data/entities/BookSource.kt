@@ -102,14 +102,10 @@ data class BookSource(
     var ruleReview: ReviewRule? = null
 ) : Parcelable, BaseSource {
 
-    // 站点测试信息(不入库, 仅随导出/导入的 JSON 走): 文本质量分 / 源评分
+    // 站点测试信息(不入库, 仅随导出/导入的 JSON 走): 汇总各测试功能的数据
     @Ignore
     @IgnoredOnParcel
-    var qualityScore: Int? = null
-
-    @Ignore
-    @IgnoredOnParcel
-    var sourceScore: Int? = null
+    var testStats: BookSourceTestStats? = null
 
     override fun getTag(): String {
         return bookSourceName
